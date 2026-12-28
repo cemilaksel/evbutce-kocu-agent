@@ -1,5 +1,5 @@
 {
-  "name": "evbutce-kocu-deneme",
+  "name": "evbutce-kocu-agent",
   "compatibility_date": "2026-12-01",
   "main": "./worker/index.ts",
   "assets": {
