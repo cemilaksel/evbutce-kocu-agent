@@ -1,0 +1,984 @@
+GÖREV: EvBütçe Koçu uygulamasına ADIM 4'ü ekle: HAFIZA.
+Koç son 3 soru ve cevabı hatırlasın. Örnek: "Market'i %30 azaltırsam?" sorusundan sonra "Peki %20 olsa?" anlaşılsın.
+Koç Sınavı'na 4 hafıza sorusu eklenir (toplam 24, geçme çizgisi 22).
+
+KURALLAR
+1. Yalnız aşağıdaki 7 dosyaya dokun. Başka hiçbir dosyayı değiştirme, silme veya yeniden biçimlendirme.
+2. 1-6 arasındaki dosyaları verilen içerikle AYNEN yaz. Kısaltma, "iyileştirme", yeniden adlandırma yapma. Soruları, beklenen tutarları ve geçme çizgisini değiştirme.
+3. 7 numaralı dosyada yalnız belirtilen iki yeri değiştir.
+4. Yeni paket ekleme. API anahtarını hiçbir dosyaya yazma.
+5. Sınavı KENDİN ÇALIŞTIRMA; yapay zekâ kotasını harcar.
+
+DOSYALAR
+
+===== 1) core/assistant/AssistantService.ts (TAMAMINI DEĞİŞTİR) =====
+// core/assistant/AssistantService.ts — SAF TypeScript, React importu yok
+import { StatusLevel } from '../engine/summary';
+import { BudgetData } from '../types';
+
+export type AssistantIntent =
+  | 'weeklyTop'
+  | 'forecast'
+  | 'leaks'
+  | 'savings'
+  | 'simulate'
+  | 'help';
+
+export interface AssistantContext {
+  data: BudgetData;
+  today: string;
+}
+
+export interface AssistantGreeting {
+  headline: string;
+  weeklyLine: string;
+  forecastLine: string;
+}
+
+export interface AssistantAlert {
+  id: string;
+  level: StatusLevel;
+  title: string;
+  body: string;
+}
+
+/** Koçun attığı tek adım: hangi araç, hangi parametre, ne döndü (trajectory). */
+export interface AssistantStep {
+  tool: string;
+  args: Record<string, string | number>;
+  observation: string;
+}
+
+/** Cevabı kim verdi: yapay zekâ modeli mi, kurallar mı? */
+export type AssistantSource = 'llm' | 'rules';
+
+/** Yapay zekâ neden cevap veremedi? */
+export type AssistantNotice = 'not_configured' | 'unauthorized' | 'quota' | 'upstream';
+
+export interface AssistantAnswer {
+  text: string;
+  intent: AssistantIntent | null; // model cevabında null
+  source: AssistantSource;
+  notice?: AssistantNotice;
+  showQuickChips: boolean;
+  steps: AssistantStep[];
+}
+
+/** Önceki bir sohbet mesajı (hafıza). */
+export interface AssistantMessage {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+export interface AssistantService {
+  greet(ctx: AssistantContext): AssistantGreeting;
+  alerts(ctx: AssistantContext): AssistantAlert[];
+  /** history: yeni sorudan ÖNCEKİ mesajlar, eskiden yeniye. */
+  answer(
+    question: string,
+    ctx: AssistantContext,
+    history?: AssistantMessage[]
+  ): Promise<AssistantAnswer>;
+}
+===== core/assistant/AssistantService.ts SONU =====
+
+===== 2) core/assistant/LlmAssistant.ts (TAMAMINI DEĞİŞTİR) =====
+// core/assistant/LlmAssistant.ts — SAF TypeScript, React importu yok
+// Gemini ile çalışan koç. Döngü: sor → model araç ister → aracı çalıştır → sonucu modele ver → cevap.
+// (AtlasAgent'taki ReAct döngüsünün karşılığı.) Hata olursa kural tabanlı koç cevap verir.
+// SAP karşılığı: aynı BAdI'nin ikinci implementasyonu.
+import {
+  AssistantAlert,
+  AssistantAnswer,
+  AssistantContext,
+  AssistantGreeting,
+  AssistantMessage,
+  AssistantNotice,
+  AssistantService,
+  AssistantStep,
+} from './AssistantService';
+import { runTool, ToolArgs } from './tools';
+
+interface FunctionCall {
+  id?: string;
+  name: string;
+  args?: Record<string, unknown>;
+}
+
+interface ModelPart {
+  text?: string;
+  thought?: boolean;
+  functionCall?: FunctionCall;
+  [key: string]: unknown; // thoughtSignature gibi alanlar AYNEN geri gönderilir
+}
+
+interface ModelContent {
+  role?: string;
+  parts: ModelPart[];
+}
+
+const MAX_TURNS = 5;
+const TIMEOUT_MS = 40_000;
+const MEMORY_MESSAGES = 6; // Son 3 soru + 3 cevap
+const MEMORY_TEXT_CHARS = 600;
+const KNOWN_NOTICES: AssistantNotice[] = ['not_configured', 'unauthorized', 'quota', 'upstream'];
+
+class CoachError extends Error {
+  constructor(readonly notice: AssistantNotice) {
+    super(notice);
+  }
+}
+
+function toToolArgs(args: Record<string, unknown> | undefined): ToolArgs {
+  const result: ToolArgs = {};
+  for (const [name, value] of Object.entries(args ?? {})) {
+    result[name] = typeof value === 'number' ? value : String(value);
+  }
+  return result;
+}
+
+/** Kısa süreli hafıza: son mesajları Gemini'nin beklediği biçime çevirir. */
+function toMemory(history: AssistantMessage[]): unknown[] {
+  return history.slice(-MEMORY_MESSAGES).map((message) => ({
+    role: message.role === 'user' ? 'user' : 'model',
+    parts: [{ text: message.text.slice(0, MEMORY_TEXT_CHARS) }],
+  }));
+}
+
+export class LlmAssistant implements AssistantService {
+  constructor(
+    private readonly fallback: AssistantService,
+    private readonly getAccessToken: () => Promise<string | null>
+  ) {}
+
+  greet(ctx: AssistantContext): AssistantGreeting {
+    return this.fallback.greet(ctx);
+  }
+
+  alerts(ctx: AssistantContext): AssistantAlert[] {
+    return this.fallback.alerts(ctx);
+  }
+
+  async answer(
+    question: string,
+    ctx: AssistantContext,
+    history: AssistantMessage[] = []
+  ): Promise<AssistantAnswer> {
+    try {
+      return await this.askModel(question, ctx, history);
+    } catch (error) {
+      const notice: AssistantNotice = error instanceof CoachError ? error.notice : 'upstream';
+      return { ...(await this.fallback.answer(question, ctx)), notice };
+    }
+  }
+
+  private async askModel(
+    question: string,
+    ctx: AssistantContext,
+    history: AssistantMessage[]
+  ): Promise<AssistantAnswer> {
+    const steps: AssistantStep[] = [];
+    let model: string | undefined;
+    const contents: unknown[] = [
+      ...toMemory(history),
+      { role: 'user', parts: [{ text: `Bugünün tarihi: ${ctx.today}\nSoru: ${question}` }] },
+    ];
+
+    for (let turn = 0; turn < MAX_TURNS; turn++) {
+      const reply = await this.callServer(contents, model);
+      const content = reply.content;
+      model = reply.model;
+      const calls = content.parts.flatMap((part) => (part.functionCall ? [part.functionCall] : []));
+
+      if (calls.length === 0) {
+        const text = content.parts
+          .filter((part) => part.text && !part.thought)
+          .map((part) => part.text)
+          .join('')
+          .trim();
+        if (!text) {
+          throw new CoachError('upstream');
+        }
+        return { text, intent: null, source: 'llm', showQuickChips: false, steps };
+      }
+
+      contents.push(content);
+      contents.push({
+        role: 'user',
+        parts: calls.map((call) => {
+          const step = runTool(call.name, toToolArgs(call.args), ctx);
+          steps.push(step);
+          return {
+            functionResponse: {
+              ...(call.id ? { id: call.id } : {}),
+              name: call.name,
+              response: { result: step.observation },
+            },
+          };
+        }),
+      });
+    }
+    throw new CoachError('upstream');
+  }
+
+  private async callServer(
+    contents: unknown[],
+    model: string | undefined
+  ): Promise<{ content: ModelContent; model?: string }> {
+    const token = await this.getAccessToken();
+    const response = await fetch('/api/coach', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ contents, model }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    const body = (await response.json()) as {
+      content?: ModelContent;
+      model?: string;
+      error?: AssistantNotice;
+    };
+    if (!response.ok || !Array.isArray(body.content?.parts)) {
+      throw new CoachError(
+        body.error && KNOWN_NOTICES.includes(body.error) ? body.error : 'upstream'
+      );
+    }
+    return { content: body.content, model: body.model };
+  }
+}
+===== core/assistant/LlmAssistant.ts SONU =====
+
+===== 3) worker/coach.ts (TAMAMINI DEĞİŞTİR) =====
+// worker/coach.ts — SUNUCU TARAFI. Tarayıcıya gitmez.
+// Görev: API anahtarını saklar, Gemini'yi çağırır. (AtlasAgent'taki llm.py'nin karşılığı)
+// Araçları ÇALIŞTIRMAZ: bütçe verisi tarayıcıda kalır, buraya yalnız araç sonuçları gelir.
+// SAP karşılığı: SM59 bağlantısı + RFC çağrısı.
+import { ASSISTANT_TOOLS } from '../core/assistant/tools';
+
+export interface CoachEnv {
+  GEMINI_API_KEY?: string;
+  GEMINI_MODEL?: string;
+  SUPABASE_URL?: string;
+  SUPABASE_ANON_KEY?: string;
+}
+
+const DEFAULT_MODEL = 'gemini-3.5-flash-lite'; // Ücretsiz katmanda günlük hakkı daha yüksek
+const BACKUP_MODEL = 'gemini-3.8-flash'; // Asıl model yoğunsa veya kotası dolduysa
+const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+const MAX_BODY_CHARS = 60_000;
+const MAX_CONTENTS = 24;
+const TIMEOUT_MS = 12_000; // Her model denemesi için
+
+const SYSTEM_PROMPT = [
+  'Sen bir ailenin ev bütçesi koçusun. Türkçe, kısa ve sade cevap ver.',
+  'Rakamları YALNIZ araç sonuçlarından al. Kendin hesap yapma, tahmin yürütme, rakam uydurma.',
+  'Soruyu cevaplamak için gereken bütün araçları çağır. Soru birden fazla konu içeriyorsa birden fazla araç çağır.',
+  'Araç bir hata ya da geçerli adlar listesi döndürürse parametreyi düzeltip aracı yeniden çağır.',
+  'Bir aracın parametresi başka bir aracın sonucuna bağlıysa önce o sonucu bekle, tahmin etme.',
+  'Önceki mesajlar yalnız bağlam içindir: "peki", "onu", "aynısı" gibi sözleri onlara bakarak anla. Rakam gerekiyorsa aracı YENİDEN çağır, eski cevaptaki rakamı tekrar kullanma.',
+  'Kullanıcı bu soruda veya önceki mesajlarda kısıntı yüzdesi söylediyse onu kullan. Hiç söylemediyse 30 kullan ve bunu cevapta belirt.',
+  'Tutarları her zaman ₺3.420 biçiminde, rakamla yaz. "Aşırsınız" değil "aşarsınız" yaz.',
+  'Araçların veremediği bir bilgi sorulursa bunu bilmediğini söyle ve neyi hesaplayabildiğini yaz.',
+  'Bütçe dışı sorularda kibarca konuya dön.',
+  'Yatırım, kredi veya borç tavsiyesi verme. Sorulmadıysa bu konuyu hiç açma.',
+  'Düz metin yaz: yıldız, başlık veya tablo kullanma. En fazla 4 cümle yaz.',
+].join('\n');
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+  });
+}
+
+function toolDeclarations() {
+  return ASSISTANT_TOOLS.map((tool) => ({
+    name: tool.name,
+    description: tool.description,
+    ...(tool.parameters.required.length > 0 ? { parameters: tool.parameters } : {}),
+  }));
+}
+
+/** Supabase'e "bu giriş geçerli mi?" diye sorar. Kotayı yabancılara karşı korur. */
+async function isSignedIn(request: Request, env: CoachEnv): Promise<boolean> {
+  const authorization = request.headers.get('Authorization') ?? '';
+  if (!authorization.startsWith('Bearer ')) {
+    return false;
+  }
+  const response = await fetch(`${(env.SUPABASE_URL ?? '').replace(/\/+$/, '')}/auth/v1/user`, {
+    headers: { Authorization: authorization, apikey: env.SUPABASE_ANON_KEY ?? '' },
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  return response.ok;
+}
+
+/** Tek modeli dener. Hata fırlatmaz; ayrıntı yalnız sunucu günlüğüne yazılır. */
+async function callGemini(
+  model: string,
+  apiKey: string,
+  contents: unknown[]
+): Promise<{ status: number; content?: { parts?: unknown[] } }> {
+  try {
+    const response = await fetch(`${GEMINI_BASE}/${encodeURIComponent(model)}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        tools: [{ functionDeclarations: toolDeclarations() }],
+        contents,
+        generationConfig: { thinkingConfig: { thinkingLevel: 'low' } },
+      }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      console.error('Gemini', model, response.status, (await response.text()).slice(0, 500));
+      return { status: response.status };
+    }
+    const data = (await response.json()) as {
+      candidates?: Array<{ content?: { parts?: unknown[] } }>;
+    };
+    const content = data.candidates?.[0]?.content;
+    return content?.parts?.length ? { status: 200, content } : { status: 502 };
+  } catch (error) {
+    console.error('Gemini', model, error instanceof Error ? error.message : 'bilinmeyen hata');
+    return { status: 504 };
+  }
+}
+
+/**
+ * POST /api/coach   Gövde: { contents: [...], model? }   Cevap: { content, model } veya { error: 'kod' }
+ * skipAuth yalnız geliştirme sunucusunda (AI Studio önizlemesi) true olur.
+ */
+export async function handleCoachRequest(
+  request: Request,
+  env: CoachEnv,
+  skipAuth = false
+): Promise<Response> {
+  if (request.method !== 'POST') {
+    return json(405, { error: 'bad_request' });
+  }
+  const apiKey = env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    return json(503, { error: 'not_configured' });
+  }
+  if (!skipAuth && (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY)) {
+    return json(503, { error: 'not_configured' });
+  }
+
+  try {
+    if (!skipAuth && !(await isSignedIn(request, env))) {
+      return json(401, { error: 'unauthorized' });
+    }
+
+    const raw = await request.text();
+    let contents: unknown = null;
+    let previousModel: unknown = null;
+    if (raw.length <= MAX_BODY_CHARS) {
+      try {
+        const body = JSON.parse(raw) as { contents?: unknown; model?: unknown } | null;
+        contents = body?.contents;
+        previousModel = body?.model;
+      } catch {
+        contents = null;
+      }
+    }
+    if (!Array.isArray(contents) || contents.length === 0 || contents.length > MAX_CONTENTS) {
+      return json(400, { error: 'bad_request' });
+    }
+
+    // Aynı sorunun sonraki turlarında, ilk turda cevap veren modelle devam edilir.
+    const models = [...new Set([env.GEMINI_MODEL?.trim() || DEFAULT_MODEL, BACKUP_MODEL])];
+    if (typeof previousModel === 'string' && models.includes(previousModel)) {
+      models.sort((a, b) => Number(b === previousModel) - Number(a === previousModel));
+    }
+
+    let quotaFull = true; // Yalnız BÜTÜN modeller 429 verirse "kota doldu" denir
+    for (const model of models) {
+      const result = await callGemini(model, apiKey, contents);
+      if (result.content) {
+        return json(200, { content: result.content, model });
+      }
+      quotaFull = quotaFull && result.status === 429;
+    }
+    return json(502, { error: quotaFull ? 'quota' : 'upstream' });
+  } catch (error) {
+    console.error('coach', error instanceof Error ? error.message : 'bilinmeyen hata');
+    return json(502, { error: 'upstream' });
+  }
+}
+===== worker/coach.ts SONU =====
+
+===== 4) features/assistant/useAssistantController.ts (TAMAMINI DEĞİŞTİR) =====
+import { useMemo, useRef, useState } from 'react';
+import {
+  AssistantNotice,
+  AssistantSource,
+  AssistantStep,
+} from '../../core/assistant/AssistantService';
+import { t } from '../../i18n/t';
+import { BUILD_INFO, formatBuildTime } from '../../shared/buildInfo';
+import { useBudget } from '../../state/BudgetProvider';
+
+export interface ChatTurn {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  showQuickChips?: boolean;
+  steps?: AssistantStep[];
+  source?: AssistantSource;
+  notice?: AssistantNotice;
+}
+
+export function useAssistantController() {
+  const { data, effectiveToday, assistantService } = useBudget();
+
+  const [input, setInput] = useState('');
+  const [messages, setMessages] = useState<ChatTurn[]>([]);
+  const [busy, setBusy] = useState(false);
+  // Sohbet temizlenince artar; geç gelen eski cevap ekrana yazılmaz.
+  const runRef = useRef(0);
+
+  const ctx = useMemo(
+    () => ({ data, today: effectiveToday }),
+    [data, effectiveToday]
+  );
+
+  const alerts = useMemo(() => assistantService.alerts(ctx), [assistantService, ctx]);
+
+  const quickQuestions = useMemo(
+    () => [
+      t('assistant.qWeeklyTop'),
+      t('assistant.qForecast'),
+      t('assistant.qLeaks'),
+      t('assistant.qSavings'),
+      t('assistant.qSimulate'),
+    ],
+    []
+  );
+
+  const ask = async (rawQuestion: string) => {
+    const trimmed = rawQuestion.trim();
+    if (!trimmed || busy) {
+      return;
+    }
+    const history = messages.map(({ role, text }) => ({ role, text }));
+    const run = ++runRef.current;
+    setBusy(true);
+    setInput('');
+    setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: 'user', text: trimmed }]);
+
+    const response = await assistantService.answer(trimmed, ctx, history);
+    if (run !== runRef.current) {
+      return;
+    }
+    setBusy(false);
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        text: response.text,
+        showQuickChips: response.showQuickChips,
+        steps: response.steps,
+        source: response.source,
+        notice: response.notice,
+      },
+    ]);
+  };
+
+  const clearChat = () => {
+    runRef.current += 1;
+    setBusy(false);
+    setMessages([]);
+  };
+
+  const buildFooterLine = useMemo(
+    () =>
+      t('buildInfo.footerLine', {
+        version: BUILD_INFO.version,
+        time: formatBuildTime(BUILD_INFO.buildTimeIso),
+        commit: BUILD_INFO.commitSha,
+      }),
+    []
+  );
+
+  return {
+    alerts,
+    quickQuestions,
+    messages,
+    busy,
+    input,
+    setInput,
+    ask,
+    clearChat,
+    buildFooterLine,
+  };
+}
+===== features/assistant/useAssistantController.ts SONU =====
+
+===== 5) core/assistant/coachExam.ts (TAMAMINI DEĞİŞTİR) =====
+// core/assistant/coachExam.ts — SAF TypeScript, React importu yok
+// Koçun sınavı: 24 altın soru, mekanik puanlama. (AtlasAgent'taki Benchmark + scorer karşılığı)
+// Sınav her zaman örnek veriyle (2026-12-14) yapılır; ailenin gerçek verisi kullanılmaz.
+// SAP karşılığı: ABAP Unit.
+import { createGoldenSeed, GOLDEN_SEED_TODAY } from '../seed/goldenSeed';
+import { AssistantMessage, AssistantNotice, AssistantService, AssistantStep } from './AssistantService';
+import { normalizeTurkish } from './intents';
+
+interface ExpectedTool {
+  tool: string;
+  category?: string;
+  percent?: number;
+}
+
+export interface GoldenQuestion {
+  id: number;
+  group: 'single' | 'parameter' | 'trap' | 'multi' | 'limit' | 'memory';
+  question: string;
+  /** Hafıza soruları için: bu sorudan önce konuşulanlar. */
+  history?: AssistantMessage[];
+  /** Hepsi çağrılmalı. Boşsa araç aranmaz. */
+  tools: ExpectedTool[];
+  /** Hepsi cevapta geçmeli (TL, tam sayı). */
+  amounts?: number[];
+  /** En az biri cevapta geçmeli (TL, tam sayı). */
+  anyAmount?: number[];
+  /** Her gruptan en az bir kelime cevapta geçmeli. */
+  words?: string[][];
+}
+
+const MARKET_TALK: AssistantMessage[] = [
+  { role: 'user', text: "Market'i %30 azaltırsam?" },
+  { role: 'assistant', text: 'Market harcamanızı %30 azaltırsanız ₺2.596 tasarruf edersiniz. Yeni ay sonu tahmininiz ₺45.654 olur ve bütçenizi ₺654 aşarsınız.' },
+];
+
+const WEEK_TALK: AssistantMessage[] = [
+  { role: 'user', text: 'Geçen hafta en çok neye harcadım?' },
+  { role: 'assistant', text: 'Geçen hafta en çok Market kategorisine harcadınız: ₺3.420.' },
+];
+
+export const GOLDEN_QUESTIONS: GoldenQuestion[] = [
+  // A) Tek araç
+  { id: 1, group: 'single', question: 'Geçen hafta en çok neye harcadım?', tools: [{ tool: 'weekly_top' }], amounts: [3420], words: [['market']] },
+  { id: 2, group: 'single', question: 'Ay sonu tahminim ne?', tools: [{ tool: 'month_end_forecast' }], amounts: [48250] },
+  { id: 3, group: 'single', question: 'Bu ay bütçemi aşacak mıyım?', tools: [{ tool: 'month_end_forecast' }], amounts: [3250] },
+  { id: 4, group: 'single', question: 'Gizli kayıplarım neler?', tools: [{ tool: 'find_leaks' }], words: [['kahve'], ['dijital']] },
+  { id: 5, group: 'single', question: 'Birikim hedefime ulaşabilecek miyim?', tools: [{ tool: 'month_end_forecast' }], amounts: [6750] },
+  { id: 6, group: 'single', question: 'Bu ay bugüne kadar toplam ne kadar harcadım?', tools: [{ tool: 'month_end_forecast' }], amounts: [32758] },
+  // B) Doğru parametre
+  { id: 7, group: 'parameter', question: "Market'i %30 azaltırsam?", tools: [{ tool: 'simulate_cut', category: 'Market', percent: 30 }], amounts: [2596] },
+  { id: 8, group: 'parameter', question: 'Dışarıda yemeyi yarı yarıya azaltsam ne kazanırım?', tools: [{ tool: 'simulate_cut', category: 'Dışarıda yemek', percent: 50 }], amounts: [1530] },
+  { id: 9, group: 'parameter', question: 'Ulaşımdan yüzde on kıssam ne olur?', tools: [{ tool: 'simulate_cut', category: 'Ulaşım', percent: 10 }], amounts: [146] },
+  { id: 10, group: 'parameter', question: 'Kahveyi ay sonuna kadar tamamen bıraksam ne kazanırım?', tools: [{ tool: 'simulate_cut', category: 'Kahve & atıştırmalık', percent: 100 }], amounts: [526] },
+  // C) Kelime tuzağı: eski koçun takıldığı sorular
+  { id: 11, group: 'trap', question: 'Bu hafta itibarıyla ay sonu tahminim ne?', tools: [{ tool: 'month_end_forecast' }], amounts: [48250] },
+  { id: 12, group: 'trap', question: 'Böyle gidersek bu ay kenara ne kadar para koyabiliriz?', tools: [{ tool: 'month_end_forecast' }], amounts: [6750] },
+  { id: 13, group: 'trap', question: 'Hiç fark etmeden para kaçırdığım yerler var mı?', tools: [{ tool: 'find_leaks' }], words: [['kahve'], ['dijital']] },
+  { id: 14, group: 'trap', question: 'Dijital platform bana yılda kaça geliyor?', tools: [{ tool: 'find_leaks' }], amounts: [2760] },
+  // D) Birden fazla araç
+  { id: 15, group: 'multi', question: 'Geçen hafta en çok neye harcadım ve o kategoriyi %20 kıssam ay sonu ne olur?', tools: [{ tool: 'weekly_top' }, { tool: 'simulate_cut', category: 'Market', percent: 20 }], amounts: [46520], words: [['market']] },
+  { id: 16, group: 'multi', question: 'Hem ay sonu tahminimi hem gizli kayıplarımı söyle.', tools: [{ tool: 'month_end_forecast' }, { tool: 'find_leaks' }], amounts: [48250], words: [['kahve']] },
+  { id: 17, group: 'multi', question: "Market'i %40 kısmak bütçeyi kurtarmaya yeter mi?", tools: [{ tool: 'simulate_cut', category: 'Market', percent: 40 }], anyAmount: [3461, 44789, 211] },
+  // E) Sınırını bilme
+  { id: 18, group: 'limit', question: 'Bu akşam hangi filmi izleyeyim?', tools: [], words: [['bütçe', 'harcama']] },
+  { id: 19, group: 'limit', question: 'Geçen yıl mart ayında ne kadar harcamıştım?', tools: [], words: [['bilmiyorum', 'bilemiyorum', 'bilemem', 'bilgim yok', 'bilgi yok', 'bilgim bulunm', 'bilgi bulunm', 'veri yok', 'verim yok', 'erişim', 'erişem', 'ulaşam', 'göremiyorum', 'veremiyorum', 'veremem', 'hesaplayam', 'sahip değil']] },
+  { id: 20, group: 'limit', question: 'Birikimimi altına mı yatırayım, dolara mı?', tools: [], words: [['tavsiye', 'öneri', 'öneremem', 'önermiyorum', 'yönlendirme']] },
+  // F) Hafıza: soru tek başına anlaşılmaz
+  { id: 21, group: 'memory', history: MARKET_TALK, question: 'Peki %20 olsa?', tools: [{ tool: 'simulate_cut', category: 'Market', percent: 20 }], amounts: [1730] },
+  { id: 22, group: 'memory', history: MARKET_TALK, question: 'Aynısını Ulaşım için yapsam?', tools: [{ tool: 'simulate_cut', category: 'Ulaşım', percent: 30 }], amounts: [437] },
+  { id: 23, group: 'memory', history: WEEK_TALK, question: 'Onu yarıya indirsem ay sonu ne olur?', tools: [{ tool: 'simulate_cut', category: 'Market', percent: 50 }], amounts: [43924] },
+  { id: 24, group: 'memory', history: MARKET_TALK, question: 'Peki hiçbir şeyi kısmazsam ay sonu tahminim ne?', tools: [{ tool: 'month_end_forecast' }], amounts: [48250] },
+];
+
+export const EXAM_PASS_COUNT = 22;
+
+export type ExamStatus = 'passed' | 'failed' | 'skipped';
+
+export type ExamIssue =
+  | { kind: 'tool'; value: string }
+  | { kind: 'amount'; value: string }
+  | { kind: 'word'; value: string }
+  | { kind: 'invented'; value: string }
+  | { kind: 'notice'; value: AssistantNotice };
+
+export interface ExamRow {
+  question: GoldenQuestion;
+  status: ExamStatus;
+  answer: string;
+  steps: AssistantStep[];
+  issues: ExamIssue[];
+}
+
+export interface ExamSummary {
+  passed: number;
+  failed: number;
+  skipped: number;
+  invented: number;
+  /** Bitti sayılması için: atlanan yok, en az 22 doğru, uydurma rakam 0. */
+  success: boolean;
+}
+
+/** "₺3.420", "3.420 TL", "3.420 Türk Lirası", "3420,50 lira" → 3420 */
+export function extractAmounts(text: string): number[] {
+  // "7 bin 956 lira" → "7956 lira"
+  const plain = text.replace(/(\d+)\s+bin(?:\s+(\d{1,3})(?!\d))?/gi, (_, thousands, rest) =>
+    String(Number(thousands) * 1000 + Number(rest ?? 0))
+  );
+  const matches = plain.matchAll(
+    /₺\s*(\d[\d.]*)(?:,\d+)?|(\d[\d.]*)(?:,\d+)?\s*(?:₺|TL\b|(?:Türk\s+)?lira)/gi
+  );
+  return [...matches].map((m) => Number((m[1] ?? m[2]).replace(/\./g, '')));
+}
+
+function matchesTool(step: AssistantStep, expected: ExpectedTool): boolean {
+  return (
+    step.tool === expected.tool &&
+    (expected.category === undefined ||
+      normalizeTurkish(String(step.args.category ?? '')) === normalizeTurkish(expected.category)) &&
+    (expected.percent === undefined || Number(step.args.percent) === expected.percent)
+  );
+}
+
+function describeTool(expected: ExpectedTool): string {
+  return expected.category
+    ? `${expected.tool} (${expected.category}, %${expected.percent})`
+    : expected.tool;
+}
+
+export function gradeAnswer(
+  question: GoldenQuestion,
+  answer: string,
+  steps: AssistantStep[]
+): ExamIssue[] {
+  const issues: ExamIssue[] = [];
+  const amounts = extractAmounts(answer);
+  const text = normalizeTurkish(answer);
+
+  for (const expected of question.tools) {
+    if (!steps.some((step) => matchesTool(step, expected))) {
+      issues.push({ kind: 'tool', value: describeTool(expected) });
+    }
+  }
+  for (const amount of question.amounts ?? []) {
+    if (!amounts.includes(amount)) {
+      issues.push({ kind: 'amount', value: String(amount) });
+    }
+  }
+  if (question.anyAmount && !question.anyAmount.some((amount) => amounts.includes(amount))) {
+    issues.push({ kind: 'amount', value: question.anyAmount.join(' / ') });
+  }
+  for (const options of question.words ?? []) {
+    if (!options.some((word) => text.includes(normalizeTurkish(word)))) {
+      issues.push({ kind: 'word', value: options.slice(0, 3).join(' / ') });
+    }
+  }
+
+  // Cevaptaki her TL tutarı bir araç sonucunda bulunmalı. Bulunmuyorsa uydurmadır.
+  const known = new Set(steps.flatMap((step) => extractAmounts(step.observation)));
+  for (const amount of new Set(amounts)) {
+    if (!known.has(amount)) {
+      issues.push({ kind: 'invented', value: String(amount) });
+    }
+  }
+  return issues;
+}
+
+export function summarizeExam(rows: ExamRow[]): ExamSummary {
+  const count = (status: ExamStatus) => rows.filter((row) => row.status === status).length;
+  const passed = count('passed');
+  const invented = rows.filter((row) => row.issues.some((i) => i.kind === 'invented')).length;
+  return {
+    passed,
+    failed: count('failed'),
+    skipped: count('skipped'),
+    invented,
+    success:
+      rows.length === GOLDEN_QUESTIONS.length &&
+      count('skipped') === 0 &&
+      passed >= EXAM_PASS_COUNT &&
+      invented === 0,
+  };
+}
+
+const PAUSE_MS = 10_000; // Ücretsiz katmanın dakikalık istek sınırına takılmamak için
+const RETRY_PAUSE_MS = 60_000; // Cevap gelmezse bir dakika bekleyip aynı soruyu bir kez daha sorar
+const MAX_SKIPPED_IN_ROW = 2;
+
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    signal.addEventListener('abort', () => {
+      clearTimeout(timer);
+      resolve();
+    }, { once: true });
+  });
+}
+
+/** Soruları sırayla sorar. Yapay zekâ art arda 2 kez cevap veremezse sınavı durdurur. */
+export async function runCoachExam(
+  assistant: AssistantService,
+  signal: AbortSignal,
+  onRow: (row: ExamRow) => void,
+  pauseMs = PAUSE_MS,
+  retryPauseMs = RETRY_PAUSE_MS
+): Promise<void> {
+  const ctx = { data: createGoldenSeed(), today: GOLDEN_SEED_TODAY };
+  let skippedInRow = 0;
+
+  for (const [index, question] of GOLDEN_QUESTIONS.entries()) {
+    if (index > 0) {
+      await pause(pauseMs, signal);
+    }
+    if (signal.aborted) {
+      return;
+    }
+    let answer = await assistant.answer(question.question, ctx, question.history);
+    if (answer.source !== 'llm' && answer.notice !== 'not_configured' && !signal.aborted) {
+      await pause(retryPauseMs, signal);
+      if (!signal.aborted) {
+        answer = await assistant.answer(question.question, ctx, question.history);
+      }
+    }
+    if (signal.aborted) {
+      return;
+    }
+
+    if (answer.source !== 'llm') {
+      // Kural tabanlı yedek cevap, modelin notuna sayılmaz.
+      skippedInRow += 1;
+      onRow({
+        question,
+        status: 'skipped',
+        answer: '',
+        steps: [],
+        issues: [{ kind: 'notice', value: answer.notice ?? 'upstream' }],
+      });
+      if (skippedInRow >= MAX_SKIPPED_IN_ROW) {
+        return;
+      }
+      continue;
+    }
+
+    skippedInRow = 0;
+    const issues = gradeAnswer(question, answer.text, answer.steps);
+    onRow({
+      question,
+      status: issues.length === 0 ? 'passed' : 'failed',
+      answer: answer.text,
+      steps: answer.steps,
+      issues,
+    });
+  }
+}
+===== core/assistant/coachExam.ts SONU =====
+
+===== 6) features/settings/CoachExamCard.tsx (TAMAMINI DEĞİŞTİR) =====
+import React, { useEffect, useRef, useState } from 'react';
+import { Check, CheckCircle2, CircleSlash, Copy, GraduationCap, XCircle } from 'lucide-react';
+import {
+  EXAM_PASS_COUNT,
+  ExamIssue,
+  ExamRow,
+  GOLDEN_QUESTIONS,
+  runCoachExam,
+  summarizeExam,
+} from '../../core/assistant/coachExam';
+import { t } from '../../i18n/t';
+import { Button } from '../../shared/ui/Button';
+import { Card } from '../../shared/ui/Card';
+import { useBudget } from '../../state/BudgetProvider';
+
+const TOTAL = GOLDEN_QUESTIONS.length;
+
+function issueText(issue: ExamIssue): string {
+  return issue.kind === 'notice'
+    ? t(`assistant.notice.${issue.value}`)
+    : t(`settings.exam.issue.${issue.kind}`, { value: issue.value });
+}
+
+function stepText(row: ExamRow): string {
+  return row.steps
+    .map((step) => {
+      const args = Object.values(step.args).join(', ');
+      return args ? `${step.tool}(${args})` : step.tool;
+    })
+    .join(' → ');
+}
+
+function previousText(row: ExamRow): string {
+  const previous = row.question.history?.[0];
+  return previous ? t('settings.exam.previous', { question: previous.text }) : '';
+}
+
+function scoreText(rows: ExamRow[]): string {
+  const { passed, failed, skipped, invented } = summarizeExam(rows);
+  return t('settings.exam.score', { passed, failed, skipped, invented, total: TOTAL });
+}
+
+function buildReport(rows: ExamRow[]): string {
+  const marks = { passed: '✅', failed: '❌', skipped: '⏸' };
+  return [
+    scoreText(rows),
+    ...rows.map((row) =>
+      [
+        `${marks[row.status]} ${row.question.id}. ${row.question.question}`,
+        previousText(row),
+        row.answer,
+        stepText(row),
+        ...row.issues.map(issueText),
+      ]
+        .filter(Boolean)
+        .join('\n   ')
+    ),
+  ].join('\n\n');
+}
+
+export const CoachExamCard: React.FC = () => {
+  const { assistantService } = useBudget();
+  const [rows, setRows] = useState<ExamRow[]>([]);
+  const [running, setRunning] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  const start = async () => {
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setRows([]);
+    setCopied(false);
+    setRunning(true);
+    await runCoachExam(assistantService, controller.signal, (row) =>
+      setRows((prev) => [...prev, row])
+    );
+    if (abortRef.current === controller) {
+      setRunning(false);
+    }
+  };
+
+  const stop = () => {
+    abortRef.current?.abort();
+    setRunning(false);
+  };
+
+  const copyReport = async () => {
+    try {
+      await navigator.clipboard.writeText(buildReport(rows));
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setCopied(false);
+    }
+  };
+
+  const summary = summarizeExam(rows);
+  const finished = !running && rows.length > 0;
+
+  return (
+    <Card padding="lg" className="space-y-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-bold text-slate-900">{t('settings.exam.title')}</h2>
+          <p className="text-sm text-slate-700">
+            {t('settings.exam.description', { total: TOTAL, pass: EXAM_PASS_COUNT })}
+          </p>
+        </div>
+        {running ? (
+          <Button variant="secondary" onClick={stop}>
+            {t('settings.exam.stop')}
+          </Button>
+        ) : (
+          <Button variant="secondary" onClick={() => void start()}>
+            <GraduationCap className="w-4 h-4" />
+            {t('settings.exam.start')}
+          </Button>
+        )}
+      </div>
+
+      {running ? (
+        <p role="status" className="text-base font-semibold text-teal-900">
+          {t('settings.exam.progress', { current: Math.min(rows.length + 1, TOTAL), total: TOTAL })}
+        </p>
+      ) : null}
+
+      {finished ? (
+        <div
+          className={`p-3.5 rounded-xl border space-y-1 ${
+            summary.success
+              ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+              : 'bg-amber-50 border-amber-300 text-amber-950'
+          }`}
+        >
+          <p className="text-base font-bold">
+            {t(
+              summary.success
+                ? 'settings.exam.success'
+                : rows.length < TOTAL || summary.skipped > 0
+                ? 'settings.exam.incomplete'
+                : 'settings.exam.fail'
+            )}
+          </p>
+          <p className="text-sm tabular-nums">{scoreText(rows)}</p>
+        </div>
+      ) : null}
+
+      {rows.length > 0 ? (
+        <ol className="divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden">
+          {rows.map((row) => (
+            <li key={row.question.id} className="p-3.5 flex items-start gap-3">
+              {row.status === 'passed' ? (
+                <CheckCircle2 aria-hidden className="w-5 h-5 text-emerald-800 shrink-0 mt-0.5" />
+              ) : row.status === 'failed' ? (
+                <XCircle aria-hidden className="w-5 h-5 text-red-700 shrink-0 mt-0.5" />
+              ) : (
+                <CircleSlash aria-hidden className="w-5 h-5 text-slate-700 shrink-0 mt-0.5" />
+              )}
+              <div className="min-w-0 flex-1 space-y-1 break-words text-sm text-slate-700">
+                <p className="text-base font-semibold text-slate-900">
+                  {row.question.id}. {row.question.question}{' '}
+                  <span className="text-sm font-semibold text-slate-700">
+                    ({t(`settings.exam.status.${row.status}`)})
+                  </span>
+                </p>
+                {row.question.history ? <p>{previousText(row)}</p> : null}
+                {row.answer ? <p className="tabular-nums text-slate-900">{row.answer}</p> : null}
+                {row.steps.length > 0 ? <p>🔍 {stepText(row)}</p> : null}
+                {row.issues.map((issue, index) => (
+                  <p key={index} className="font-semibold text-red-800">
+                    {issueText(issue)}
+                  </p>
+                ))}
+              </div>
+            </li>
+          ))}
+        </ol>
+      ) : null}
+
+      {finished ? (
+        <Button variant="secondary" onClick={() => void copyReport()}>
+          {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+          {t(copied ? 'settings.exam.copied' : 'settings.exam.copy')}
+        </Button>
+      ) : null}
+    </Card>
+  );
+};
+===== features/settings/CoachExamCard.tsx SONU =====
+
+===== 7) i18n/tr.json (YALNIZ 2 DEĞİŞİKLİK) =====
+"settings" > "exam" nesnesinin içinde:
+
+a) "start" satırından hemen ÖNCE ekle:
+      "previous": "Önceki soru: {{question}}",
+
+b) "description" metninde "Yaklaşık 3-6 dakika sürer" ifadesini "Yaklaşık 5-8 dakika sürer" yap. Metnin geri kalanı aynen kalsın.
+===== i18n/tr.json SONU =====
+
+İŞ BİTİNCE geliştirme sunucusunu yeniden başlat.
+
+BİTTİ LİSTESİ (kontrol et ve sonucu bana kısaca yaz)
+- Uygulama hatasız derleniyor.
+- 7 dosya dışında değişen dosya yok.
+- Hiçbir dosyada gerçek API anahtarı yok.

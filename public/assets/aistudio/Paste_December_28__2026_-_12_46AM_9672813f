@@ -1,0 +1,1299 @@
+GÖREV: EvBütçe Koçu uygulamasına ADIM 2'yi ekle: koç Gemini ile çalışsın.
+Model soruyu okur, 4 araçtan gerekenleri seçer, sonuçları okur ve Türkçe cevap yazar.
+Yapay zekâya ulaşılamazsa bugünkü kural tabanlı koç cevap verir.
+
+KURALLAR
+1. Yalnız aşağıdaki 11 dosyaya dokun. Başka hiçbir dosyayı değiştirme, silme veya yeniden biçimlendirme.
+2. 1-9 arasındaki dosyaları verilen içerikle AYNEN yaz. Kısaltma, "iyileştirme", yeniden adlandırma yapma. SDK'ya veya express sunucusuna çevirme.
+3. 10 ve 11 numaralı dosyalarda yalnız belirtilen satırları değiştir.
+4. Yeni paket ekleme. package.json, .npmrc, YAYIN.txt, core/cloud/, core/engine/, core/repository/, core/assistant/tools.ts dosyalarına dokunma.
+5. API anahtarını HİÇBİR dosyaya yazma. Anahtar yalnız GEMINI_API_KEY ortam değişkeninden okunur. VITE_ ile başlayan bir anahtar değişkeni oluşturma.
+
+DOSYALAR
+
+===== 1) worker/coach.ts (YENİ DOSYA) =====
+// worker/coach.ts — SUNUCU TARAFI. Tarayıcıya gitmez.
+// Görev: API anahtarını saklar, Gemini'yi çağırır. (AtlasAgent'taki llm.py'nin karşılığı)
+// Araçları ÇALIŞTIRMAZ: bütçe verisi tarayıcıda kalır, buraya yalnız araç sonuçları gelir.
+// SAP karşılığı: SM59 bağlantısı + RFC çağrısı.
+import { ASSISTANT_TOOLS } from '../core/assistant/tools';
+
+export interface CoachEnv {
+  GEMINI_API_KEY?: string;
+  GEMINI_MODEL?: string;
+  SUPABASE_URL?: string;
+  SUPABASE_ANON_KEY?: string;
+}
+
+const DEFAULT_MODEL = 'gemini-3.8-flash';
+const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+const MAX_BODY_CHARS = 60_000;
+const MAX_CONTENTS = 24;
+const TIMEOUT_MS = 25_000;
+
+const SYSTEM_PROMPT = [
+  'Sen bir ailenin ev bütçesi koçusun. Türkçe, kısa ve sade cevap ver.',
+  'Rakamları YALNIZ araç sonuçlarından al. Kendin hesap yapma, tahmin yürütme, rakam uydurma.',
+  'Soruyu cevaplamak için gereken bütün araçları çağır. Soru birden fazla konu içeriyorsa birden fazla araç çağır.',
+  'Araç bir hata ya da geçerli adlar listesi döndürürse parametreyi düzeltip aracı yeniden çağır.',
+  'Kullanıcı kısıntı yüzdesi söylemediyse 30 kullan ve bunu cevapta belirt.',
+  'Araçların veremediği bir bilgi sorulursa bunu bilmediğini söyle ve neyi hesaplayabildiğini yaz.',
+  'Bütçe dışı sorularda kibarca konuya dön.',
+  'Yatırım, kredi veya borç tavsiyesi verme.',
+  'Düz metin yaz: yıldız, başlık veya tablo kullanma. En fazla 4 cümle yaz.',
+].join('\n');
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+  });
+}
+
+function toolDeclarations() {
+  return ASSISTANT_TOOLS.map((tool) => ({
+    name: tool.name,
+    description: tool.description,
+    ...(tool.parameters.required.length > 0 ? { parameters: tool.parameters } : {}),
+  }));
+}
+
+/** Supabase'e "bu giriş geçerli mi?" diye sorar. Kotayı yabancılara karşı korur. */
+async function isSignedIn(request: Request, env: CoachEnv): Promise<boolean> {
+  const authorization = request.headers.get('Authorization') ?? '';
+  if (!authorization.startsWith('Bearer ')) {
+    return false;
+  }
+  const response = await fetch(`${(env.SUPABASE_URL ?? '').replace(/\/+$/, '')}/auth/v1/user`, {
+    headers: { Authorization: authorization, apikey: env.SUPABASE_ANON_KEY ?? '' },
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  return response.ok;
+}
+
+/**
+ * POST /api/coach   Gövde: { contents: [...] }   Cevap: { content: {...} } veya { error: 'kod' }
+ * skipAuth yalnız geliştirme sunucusunda (AI Studio önizlemesi) true olur.
+ */
+export async function handleCoachRequest(
+  request: Request,
+  env: CoachEnv,
+  skipAuth = false
+): Promise<Response> {
+  if (request.method !== 'POST') {
+    return json(405, { error: 'bad_request' });
+  }
+  const apiKey = env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    return json(503, { error: 'not_configured' });
+  }
+  if (!skipAuth && (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY)) {
+    return json(503, { error: 'not_configured' });
+  }
+
+  try {
+    if (!skipAuth && !(await isSignedIn(request, env))) {
+      return json(401, { error: 'unauthorized' });
+    }
+
+    const raw = await request.text();
+    let contents: unknown = null;
+    if (raw.length <= MAX_BODY_CHARS) {
+      try {
+        contents = (JSON.parse(raw) as { contents?: unknown } | null)?.contents;
+      } catch {
+        contents = null;
+      }
+    }
+    if (!Array.isArray(contents) || contents.length === 0 || contents.length > MAX_CONTENTS) {
+      return json(400, { error: 'bad_request' });
+    }
+
+    const model = env.GEMINI_MODEL?.trim() || DEFAULT_MODEL;
+    const response = await fetch(`${GEMINI_BASE}/${encodeURIComponent(model)}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+        tools: [{ functionDeclarations: toolDeclarations() }],
+        contents,
+        generationConfig: { thinkingConfig: { thinkingLevel: 'low' } },
+      }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+
+    if (!response.ok) {
+      // Ayrıntı yalnız sunucu günlüğüne yazılır; tarayıcıya kısa kod gider.
+      console.error('Gemini', response.status, (await response.text()).slice(0, 500));
+      return json(502, { error: response.status === 429 ? 'quota' : 'upstream' });
+    }
+    const data = (await response.json()) as {
+      candidates?: Array<{ content?: { parts?: unknown[] } }>;
+    };
+    const content = data.candidates?.[0]?.content;
+    if (!content?.parts?.length) {
+      return json(502, { error: 'upstream' });
+    }
+    return json(200, { content });
+  } catch (error) {
+    console.error('coach', error instanceof Error ? error.message : 'bilinmeyen hata');
+    return json(502, { error: 'upstream' });
+  }
+}
+===== worker/coach.ts SONU =====
+
+===== 2) worker/index.ts (YENİ DOSYA) =====
+// worker/index.ts — Cloudflare Worker girişi.
+// /api/coach → koç sunucusu. Diğer her adres → dist klasöründeki web sayfası.
+import { CoachEnv, handleCoachRequest } from './coach';
+
+interface WorkerEnv extends CoachEnv {
+  ASSETS: { fetch(request: Request): Promise<Response> };
+}
+
+export default {
+  async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+    const { pathname } = new URL(request.url);
+    if (pathname === '/api/coach') {
+      return handleCoachRequest(request, env);
+    }
+    if (pathname.startsWith('/api/')) {
+      return new Response('Not found', { status: 404 });
+    }
+    return env.ASSETS.fetch(request);
+  },
+};
+===== worker/index.ts SONU =====
+
+===== 3) core/assistant/LlmAssistant.ts (YENİ DOSYA) =====
+// core/assistant/LlmAssistant.ts — SAF TypeScript, React importu yok
+// Gemini ile çalışan koç. Döngü: sor → model araç ister → aracı çalıştır → sonucu modele ver → cevap.
+// (AtlasAgent'taki ReAct döngüsünün karşılığı.) Hata olursa kural tabanlı koç cevap verir.
+// SAP karşılığı: aynı BAdI'nin ikinci implementasyonu.
+import {
+  AssistantAlert,
+  AssistantAnswer,
+  AssistantContext,
+  AssistantGreeting,
+  AssistantNotice,
+  AssistantService,
+  AssistantStep,
+} from './AssistantService';
+import { runTool, ToolArgs } from './tools';
+
+interface FunctionCall {
+  id?: string;
+  name: string;
+  args?: Record<string, unknown>;
+}
+
+interface ModelPart {
+  text?: string;
+  thought?: boolean;
+  functionCall?: FunctionCall;
+  [key: string]: unknown; // thoughtSignature gibi alanlar AYNEN geri gönderilir
+}
+
+interface ModelContent {
+  role?: string;
+  parts: ModelPart[];
+}
+
+const MAX_TURNS = 5;
+const TIMEOUT_MS = 40_000;
+const KNOWN_NOTICES: AssistantNotice[] = ['not_configured', 'unauthorized', 'quota', 'upstream'];
+
+class CoachError extends Error {
+  constructor(readonly notice: AssistantNotice) {
+    super(notice);
+  }
+}
+
+function toToolArgs(args: Record<string, unknown> | undefined): ToolArgs {
+  const result: ToolArgs = {};
+  for (const [name, value] of Object.entries(args ?? {})) {
+    result[name] = typeof value === 'number' ? value : String(value);
+  }
+  return result;
+}
+
+export class LlmAssistant implements AssistantService {
+  constructor(
+    private readonly fallback: AssistantService,
+    private readonly getAccessToken: () => Promise<string | null>
+  ) {}
+
+  greet(ctx: AssistantContext): AssistantGreeting {
+    return this.fallback.greet(ctx);
+  }
+
+  alerts(ctx: AssistantContext): AssistantAlert[] {
+    return this.fallback.alerts(ctx);
+  }
+
+  async answer(question: string, ctx: AssistantContext): Promise<AssistantAnswer> {
+    try {
+      return await this.askModel(question, ctx);
+    } catch (error) {
+      const notice: AssistantNotice = error instanceof CoachError ? error.notice : 'upstream';
+      return { ...(await this.fallback.answer(question, ctx)), notice };
+    }
+  }
+
+  private async askModel(question: string, ctx: AssistantContext): Promise<AssistantAnswer> {
+    const steps: AssistantStep[] = [];
+    const contents: unknown[] = [
+      { role: 'user', parts: [{ text: `Bugünün tarihi: ${ctx.today}\nSoru: ${question}` }] },
+    ];
+
+    for (let turn = 0; turn < MAX_TURNS; turn++) {
+      const content = await this.callServer(contents);
+      const calls = content.parts.flatMap((part) => (part.functionCall ? [part.functionCall] : []));
+
+      if (calls.length === 0) {
+        const text = content.parts
+          .filter((part) => part.text && !part.thought)
+          .map((part) => part.text)
+          .join('')
+          .trim();
+        if (!text) {
+          throw new CoachError('upstream');
+        }
+        return { text, intent: null, source: 'llm', showQuickChips: false, steps };
+      }
+
+      contents.push(content);
+      contents.push({
+        role: 'user',
+        parts: calls.map((call) => {
+          const step = runTool(call.name, toToolArgs(call.args), ctx);
+          steps.push(step);
+          return {
+            functionResponse: {
+              ...(call.id ? { id: call.id } : {}),
+              name: call.name,
+              response: { result: step.observation },
+            },
+          };
+        }),
+      });
+    }
+    throw new CoachError('upstream');
+  }
+
+  private async callServer(contents: unknown[]): Promise<ModelContent> {
+    const token = await this.getAccessToken();
+    const response = await fetch('/api/coach', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ contents }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    const body = (await response.json()) as { content?: ModelContent; error?: AssistantNotice };
+    if (!response.ok || !Array.isArray(body.content?.parts)) {
+      throw new CoachError(
+        body.error && KNOWN_NOTICES.includes(body.error) ? body.error : 'upstream'
+      );
+    }
+    return body.content;
+  }
+}
+===== core/assistant/LlmAssistant.ts SONU =====
+
+===== 4) core/assistant/AssistantService.ts (TAMAMINI DEĞİŞTİR) =====
+// core/assistant/AssistantService.ts — SAF TypeScript, React importu yok
+import { StatusLevel } from '../engine/summary';
+import { BudgetData } from '../types';
+
+export type AssistantIntent =
+  | 'weeklyTop'
+  | 'forecast'
+  | 'leaks'
+  | 'savings'
+  | 'simulate'
+  | 'help';
+
+export interface AssistantContext {
+  data: BudgetData;
+  today: string;
+}
+
+export interface AssistantGreeting {
+  headline: string;
+  weeklyLine: string;
+  forecastLine: string;
+}
+
+export interface AssistantAlert {
+  id: string;
+  level: StatusLevel;
+  title: string;
+  body: string;
+}
+
+/** Koçun attığı tek adım: hangi araç, hangi parametre, ne döndü (trajectory). */
+export interface AssistantStep {
+  tool: string;
+  args: Record<string, string | number>;
+  observation: string;
+}
+
+/** Cevabı kim verdi: yapay zekâ modeli mi, kurallar mı? */
+export type AssistantSource = 'llm' | 'rules';
+
+/** Yapay zekâ neden cevap veremedi? */
+export type AssistantNotice = 'not_configured' | 'unauthorized' | 'quota' | 'upstream';
+
+export interface AssistantAnswer {
+  text: string;
+  intent: AssistantIntent | null; // model cevabında null
+  source: AssistantSource;
+  notice?: AssistantNotice;
+  showQuickChips: boolean;
+  steps: AssistantStep[];
+}
+
+export interface AssistantService {
+  greet(ctx: AssistantContext): AssistantGreeting;
+  alerts(ctx: AssistantContext): AssistantAlert[];
+  answer(question: string, ctx: AssistantContext): Promise<AssistantAnswer>;
+}
+===== core/assistant/AssistantService.ts SONU =====
+
+===== 5) core/assistant/RuleBasedAssistant.ts (TAMAMINI DEĞİŞTİR) =====
+// core/assistant/RuleBasedAssistant.ts — SAF TypeScript, React importu yok
+import { t } from '../../i18n/t';
+import { formatDateTr } from '../dates';
+import { requiredCutPct, simulateCut } from '../engine/simulate';
+import { computeMonthSummary } from '../engine/summary';
+import { formatMoney } from '../money';
+import { withDativeSuffix } from '../turkish';
+import { Category } from '../types';
+import {
+  AssistantAlert,
+  AssistantAnswer,
+  AssistantContext,
+  AssistantGreeting,
+  AssistantIntent,
+  AssistantService,
+  AssistantStep,
+} from './AssistantService';
+import { detectIntent, extractSimulateParams } from './intents';
+import { runTool } from './tools';
+
+function formatChangeText(changePct: number | null): string {
+  if (changePct === null) {
+    return t('insights.weeklyTopNew');
+  }
+  if (changePct > 0) {
+    return t('insights.weeklyChangeUp', { pct: changePct });
+  }
+  if (changePct < 0) {
+    return t('insights.weeklyChangeDown', { pct: Math.abs(changePct) });
+  }
+  return t('insights.weeklyChangeFlat');
+}
+
+interface ComposedAnswer {
+  text: string;
+  intent: AssistantIntent;
+  showQuickChips: boolean;
+}
+
+export class RuleBasedAssistant implements AssistantService {
+  greet(ctx: AssistantContext): AssistantGreeting {
+    const summary = computeMonthSummary(ctx.data, ctx.today);
+
+    const headline = t('assistant.greetingHello', {
+      household: ctx.data.household.name,
+      date: formatDateTr(ctx.today),
+    });
+
+    const weeklyLine = summary.weeklyTop
+      ? t('insights.weeklyTopLine', {
+          emoji: summary.weeklyTop.categoryEmoji,
+          categoryWithSuffix: withDativeSuffix(summary.weeklyTop.categoryName),
+          amount: formatMoney(summary.weeklyTop.amountMinor),
+          change: formatChangeText(summary.weeklyTop.changePct),
+        })
+      : t('insights.weeklyTopEmpty');
+
+    let forecastLine: string;
+    if (summary.expenseMinor === 0) {
+      forecastLine = t('insights.forecastNoData');
+    } else if (summary.forecast.overrunMinor > 0) {
+      forecastLine = t('insights.forecastOverrunLine', {
+        overrun: formatMoney(summary.forecast.overrunMinor),
+        goal: formatMoney(summary.savingsGoalMinor),
+        projectedSavings: formatMoney(summary.projectedSavingsMinor),
+      });
+    } else {
+      forecastLine = t('insights.forecastSafeLine', {
+        remaining: formatMoney(Math.abs(summary.forecast.overrunMinor)),
+        goal: formatMoney(summary.savingsGoalMinor),
+      });
+    }
+
+    return {
+      headline,
+      weeklyLine,
+      forecastLine,
+    };
+  }
+
+  alerts(ctx: AssistantContext): AssistantAlert[] {
+    const summary = computeMonthSummary(ctx.data, ctx.today);
+    const list: AssistantAlert[] = [];
+
+    // 1. Aşım tahmini uyarısı
+    if (summary.forecast.overrunMinor > 0) {
+      list.push({
+        id: 'alert-overrun',
+        level: 'red',
+        title: t('assistant.alertOverrunTitle'),
+        body: t('assistant.alertOverrunBody', {
+          overrun: formatMoney(summary.forecast.overrunMinor),
+        }),
+      });
+    }
+
+    // 2. Limitin %80'ini geçen değişken kategori veya limiti aşan (kırmızı) kategori
+    // Sabit giderler hiçbir zaman sarı uyarı olarak eklenmez.
+    const alertCategory =
+      summary.categories.find(
+        (c) =>
+          c.category.kind === 'variable' &&
+          (c.status === 'red' || c.status === 'amber')
+      ) ??
+      summary.categories.find(
+        (c) => c.category.kind === 'fixed' && c.status === 'red'
+      );
+
+    if (alertCategory && list.length < 3) {
+      const alertLevel =
+        alertCategory.category.kind === 'fixed' ? 'red' : alertCategory.status;
+      if (alertLevel === 'red') {
+        list.push({
+          id: `alert-cat-${alertCategory.category.id}`,
+          level: 'red',
+          title: t('assistant.alertCategoryOverrunTitle'),
+          body: t('assistant.alertCategoryOverrunBody', {
+            emoji: alertCategory.category.emoji,
+            category: alertCategory.category.name,
+            projected: formatMoney(alertCategory.projectedMinor),
+            limit: formatMoney(alertCategory.limitMinor),
+            overrun: formatMoney(alertCategory.overrunMinor),
+          }),
+        });
+      } else {
+        list.push({
+          id: `alert-cat-${alertCategory.category.id}`,
+          level: alertLevel,
+          title: t('assistant.alertNearLimitTitle'),
+          body: t('assistant.alertNearLimitBody', {
+            emoji: alertCategory.category.emoji,
+            category: alertCategory.category.name,
+            pct: alertCategory.spentPctOfLimit,
+            spent: formatMoney(alertCategory.spentMinor),
+            limit: formatMoney(alertCategory.limitMinor),
+          }),
+        });
+      }
+    }
+
+    // 3. En yüksek yıllık gizli kayıp
+    if (summary.leaks.length > 0 && list.length < 3) {
+      const topLeak = summary.leaks[0];
+      list.push({
+        id: `alert-leak-${topLeak.key}`,
+        level: 'amber',
+        title: t('assistant.alertLeakTitle'),
+        body: t('assistant.alertLeakBody', {
+          label: topLeak.label,
+          monthly: formatMoney(topLeak.total30DaysMinor),
+          yearly: formatMoney(topLeak.yearlyMinor),
+        }),
+      });
+    }
+
+    if (list.length === 0) {
+      list.push({
+        id: 'alert-all-good',
+        level: 'green',
+        title: t('assistant.alertAllGoodTitle'),
+        body: t('assistant.alertAllGoodBody'),
+      });
+    }
+
+    return list.slice(0, 3);
+  }
+
+  async answer(question: string, ctx: AssistantContext): Promise<AssistantAnswer> {
+    const composed = this.compose(question, ctx);
+    return {
+      ...composed,
+      source: 'rules',
+      steps: this.collectSteps(composed.intent, question, ctx),
+    };
+  }
+
+  /** Niyete karşılık gelen aracı çalıştırır ve adımı döndürür ("Nasıl buldum?" bölümü). */
+  private collectSteps(
+    intent: AssistantIntent,
+    question: string,
+    ctx: AssistantContext
+  ): AssistantStep[] {
+    switch (intent) {
+      case 'weeklyTop':
+        return [runTool('weekly_top', {}, ctx)];
+      case 'forecast':
+      case 'savings':
+        return [runTool('month_end_forecast', {}, ctx)];
+      case 'leaks':
+        return [runTool('find_leaks', {}, ctx)];
+      case 'simulate': {
+        const { category, pct } = extractSimulateParams(question, ctx.data.categories);
+        const target = category ?? this.fallbackCategory(ctx);
+        return target
+          ? [runTool('simulate_cut', { category: target.name, percent: pct }, ctx)]
+          : [];
+      }
+      default:
+        return [];
+    }
+  }
+
+  /** Soruda kategori yoksa en çok sapan değişken kategori kullanılır. */
+  private fallbackCategory(ctx: AssistantContext): Category | null {
+    const summary = computeMonthSummary(ctx.data, ctx.today);
+    return (
+      summary.topDeviatingCategories.find((c) => c.category.kind === 'variable')?.category ?? null
+    );
+  }
+
+  private compose(question: string, ctx: AssistantContext): ComposedAnswer {
+    const intent = detectIntent(question);
+    const summary = computeMonthSummary(ctx.data, ctx.today);
+
+    if (intent === 'weeklyTop') {
+      if (!summary.weeklyTop) {
+        return {
+          intent,
+          text: t('assistant.answers.weeklyTopEmpty'),
+          showQuickChips: false,
+        };
+      }
+      return {
+        intent,
+        text: t('assistant.answers.weeklyTopFound', {
+          emoji: summary.weeklyTop.categoryEmoji,
+          categoryWithSuffix: withDativeSuffix(summary.weeklyTop.categoryName),
+          amount: formatMoney(summary.weeklyTop.amountMinor),
+          change: formatChangeText(summary.weeklyTop.changePct),
+        }),
+        showQuickChips: false,
+      };
+    }
+
+    if (intent === 'forecast') {
+      if (summary.forecast.overrunMinor > 0) {
+        return {
+          intent,
+          text: t('assistant.answers.forecastOverrun', {
+            spent: formatMoney(summary.forecast.spentMinor),
+            projected: formatMoney(summary.forecast.projectedMinor),
+            overrun: formatMoney(summary.forecast.overrunMinor),
+            goal: formatMoney(summary.savingsGoalMinor),
+            projectedSavings: formatMoney(summary.projectedSavingsMinor),
+          }),
+          showQuickChips: false,
+        };
+      }
+      return {
+        intent,
+        text: t('assistant.answers.forecastSafe', {
+          spent: formatMoney(summary.forecast.spentMinor),
+          projected: formatMoney(summary.forecast.projectedMinor),
+          remaining: formatMoney(Math.abs(summary.forecast.overrunMinor)),
+        }),
+        showQuickChips: false,
+      };
+    }
+
+    if (intent === 'leaks') {
+      if (summary.leaks.length === 0) {
+        return {
+          intent,
+          text: t('assistant.answers.leaksEmpty'),
+          showQuickChips: false,
+        };
+      }
+      const totalYearly = summary.leaks.reduce((s, l) => s + l.yearlyMinor, 0);
+      const listText = summary.leaks
+        .slice(0, 4)
+        .map((l) =>
+          t('assistant.answers.leaksItem', {
+            label: l.label,
+            type:
+              l.kind === 'subscription'
+                ? t('dashboard.leakTypeSubscription')
+                : t('dashboard.leakTypeSmall'),
+            monthly: formatMoney(l.total30DaysMinor),
+            yearly: formatMoney(l.yearlyMinor),
+          })
+        )
+        .join('; ');
+      return {
+        intent,
+        text: t('assistant.answers.leaksFound', {
+          count: summary.leaks.length,
+          totalYearly: formatMoney(totalYearly),
+          list: listText,
+        }),
+        showQuickChips: false,
+      };
+    }
+
+    if (intent === 'savings') {
+      if (summary.forecast.overrunMinor > 0) {
+        return {
+          intent,
+          text: t('assistant.answers.savingsOverrun', {
+            goal: formatMoney(summary.savingsGoalMinor),
+            overrun: formatMoney(summary.forecast.overrunMinor),
+            projectedSavings: formatMoney(summary.projectedSavingsMinor),
+          }),
+          showQuickChips: false,
+        };
+      }
+      return {
+        intent,
+        text: t('assistant.answers.savingsSafe', {
+          goal: formatMoney(summary.savingsGoalMinor),
+          projectedSavings: formatMoney(summary.projectedSavingsMinor),
+        }),
+        showQuickChips: false,
+      };
+    }
+
+    if (intent === 'simulate') {
+      const { category, pct } = extractSimulateParams(question, ctx.data.categories);
+      const fallbackCat = category ?? this.fallbackCategory(ctx);
+
+      if (!fallbackCat) {
+        return {
+          intent,
+          text: t('assistant.answers.simulateNoCategory'),
+          showQuickChips: true,
+        };
+      }
+
+      const sim = simulateCut(ctx.data, ctx.today, fallbackCat.id, pct);
+      const req = requiredCutPct(ctx.data, ctx.today, fallbackCat.id);
+
+      if (sim.newOverrunMinor > 0) {
+        const requiredText =
+          req.status === 'achievable' && req.pct !== null
+            ? t('dashboard.simulatorRequired', { pct: req.pct })
+            : req.status === 'impossible'
+            ? t('dashboard.simulatorImpossible')
+            : '';
+        return {
+          intent,
+          text: t('assistant.answers.simulateOverrun', {
+            emoji: fallbackCat.emoji,
+            category: fallbackCat.name,
+            pct: sim.cutPct,
+            saving: formatMoney(sim.savingMinor),
+            newOverrun: formatMoney(sim.newOverrunMinor),
+            requiredText,
+          }),
+          showQuickChips: false,
+        };
+      }
+
+      return {
+        intent,
+        text: t('assistant.answers.simulateSafe', {
+          emoji: fallbackCat.emoji,
+          category: fallbackCat.name,
+          pct: sim.cutPct,
+          saving: formatMoney(sim.savingMinor),
+          remaining: formatMoney(Math.abs(sim.newOverrunMinor)),
+        }),
+        showQuickChips: false,
+      };
+    }
+
+    return {
+      intent: 'help',
+      text: t('assistant.answers.help'),
+      showQuickChips: true,
+    };
+  }
+}
+===== core/assistant/RuleBasedAssistant.ts SONU =====
+
+===== 6) features/assistant/useAssistantController.ts (TAMAMINI DEĞİŞTİR) =====
+import { useMemo, useRef, useState } from 'react';
+import {
+  AssistantNotice,
+  AssistantSource,
+  AssistantStep,
+} from '../../core/assistant/AssistantService';
+import { t } from '../../i18n/t';
+import { BUILD_INFO, formatBuildTime } from '../../shared/buildInfo';
+import { useBudget } from '../../state/BudgetProvider';
+
+export interface ChatTurn {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  showQuickChips?: boolean;
+  steps?: AssistantStep[];
+  source?: AssistantSource;
+  notice?: AssistantNotice;
+}
+
+export function useAssistantController() {
+  const { data, effectiveToday, assistantService } = useBudget();
+
+  const [input, setInput] = useState('');
+  const [messages, setMessages] = useState<ChatTurn[]>([]);
+  const [busy, setBusy] = useState(false);
+  // Sohbet temizlenince artar; geç gelen eski cevap ekrana yazılmaz.
+  const runRef = useRef(0);
+
+  const ctx = useMemo(
+    () => ({ data, today: effectiveToday }),
+    [data, effectiveToday]
+  );
+
+  const alerts = useMemo(() => assistantService.alerts(ctx), [assistantService, ctx]);
+
+  const quickQuestions = useMemo(
+    () => [
+      t('assistant.qWeeklyTop'),
+      t('assistant.qForecast'),
+      t('assistant.qLeaks'),
+      t('assistant.qSavings'),
+      t('assistant.qSimulate'),
+    ],
+    []
+  );
+
+  const ask = async (rawQuestion: string) => {
+    const trimmed = rawQuestion.trim();
+    if (!trimmed || busy) {
+      return;
+    }
+    const run = ++runRef.current;
+    setBusy(true);
+    setInput('');
+    setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: 'user', text: trimmed }]);
+
+    const response = await assistantService.answer(trimmed, ctx);
+    if (run !== runRef.current) {
+      return;
+    }
+    setBusy(false);
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        text: response.text,
+        showQuickChips: response.showQuickChips,
+        steps: response.steps,
+        source: response.source,
+        notice: response.notice,
+      },
+    ]);
+  };
+
+  const clearChat = () => {
+    runRef.current += 1;
+    setBusy(false);
+    setMessages([]);
+  };
+
+  const buildFooterLine = useMemo(
+    () =>
+      t('buildInfo.footerLine', {
+        version: BUILD_INFO.version,
+        time: formatBuildTime(BUILD_INFO.buildTimeIso),
+        commit: BUILD_INFO.commitSha,
+      }),
+    []
+  );
+
+  return {
+    alerts,
+    quickQuestions,
+    messages,
+    busy,
+    input,
+    setInput,
+    ask,
+    clearChat,
+    buildFooterLine,
+  };
+}
+===== features/assistant/useAssistantController.ts SONU =====
+
+===== 7) features/assistant/AssistantView.tsx (TAMAMINI DEĞİŞTİR) =====
+import React, { useEffect, useRef } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  Send,
+  Clock,
+  PanelLeftClose,
+  PanelLeftOpen,
+  MessageCircle,
+} from 'lucide-react';
+import { StatusLevel } from '../../core/engine/summary';
+import { t } from '../../i18n/t';
+import { useAssistantController } from './useAssistantController';
+
+export interface AssistantViewProps {
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
+  focusSignal?: number;
+}
+
+function AlertStyle(level: StatusLevel) {
+  if (level === 'red') {
+    return {
+      box: 'bg-red-50 border-red-300 text-red-950',
+      icon: <AlertCircle className="w-5 h-5 text-red-700 shrink-0 mt-0.5" />,
+    };
+  }
+  if (level === 'amber') {
+    return {
+      box: 'bg-amber-50 border-amber-300 text-amber-950',
+      icon: <AlertTriangle className="w-5 h-5 text-amber-800 shrink-0 mt-0.5" />,
+    };
+  }
+  if (level === 'gray') {
+    return {
+      box: 'bg-slate-50 border-slate-300 text-slate-900',
+      icon: <Clock className="w-5 h-5 text-slate-700 shrink-0 mt-0.5" />,
+    };
+  }
+  return {
+    box: 'bg-emerald-50 border-emerald-300 text-emerald-950',
+    icon: <CheckCircle2 className="w-5 h-5 text-emerald-800 shrink-0 mt-0.5" />,
+  };
+}
+
+export const AssistantView: React.FC<AssistantViewProps> = ({
+  collapsed = false,
+  onToggleCollapse,
+  focusSignal = 0,
+}) => {
+  const ctrl = useAssistantController();
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (ctrl.messages.length > 0) {
+      bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [ctrl.messages]);
+
+  useEffect(() => {
+    if (focusSignal > 0 && !collapsed) {
+      window.setTimeout(() => {
+        inputRef.current?.focus();
+      }, 30);
+    }
+  }, [focusSignal, collapsed]);
+
+  if (collapsed && onToggleCollapse) {
+    const hasRed = ctrl.alerts.some((a) => a.level === 'red');
+    const hasAmber = ctrl.alerts.some((a) => a.level === 'amber');
+    return (
+      <div className="h-full w-16 bg-white flex flex-col items-center py-3 gap-3">
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          aria-label={t('assistant.expandPanel')}
+          title={t('assistant.expandPanel')}
+          className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-800 hover:bg-slate-100 cursor-pointer"
+        >
+          <PanelLeftOpen className="w-5 h-5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          aria-label={t('assistant.alertsTitle')}
+          title={t('assistant.alertsTitle')}
+          className={`min-h-[44px] min-w-[44px] flex flex-col items-center justify-center rounded-xl border cursor-pointer ${
+            hasRed
+              ? 'bg-red-50 border-red-300 text-red-700'
+              : hasAmber
+              ? 'bg-amber-50 border-amber-300 text-amber-800'
+              : 'bg-emerald-50 border-emerald-300 text-emerald-800'
+          }`}
+        >
+          {hasRed ? (
+            <AlertCircle className="w-5 h-5" />
+          ) : hasAmber ? (
+            <AlertTriangle className="w-5 h-5" />
+          ) : (
+            <CheckCircle2 className="w-5 h-5" />
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          aria-label={t('assistant.title')}
+          title={t('assistant.title')}
+          className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-teal-800 hover:bg-teal-50 cursor-pointer"
+        >
+          <MessageCircle className="w-5 h-5" />
+        </button>
+      </div>
+    );
+  }
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void ctrl.ask(ctrl.input);
+  };
+
+  return (
+    <div className="flex flex-col h-full bg-white">
+      {/* Scrollable Coach Feed: Uyarılar + Hazır Sorular + Sohbet */}
+      <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+        <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200">
+          <div className="min-w-0">
+            <h2 className="text-lg font-bold text-slate-900">
+              {t('assistant.title')}
+            </h2>
+            <p className="text-sm text-slate-700">{t('assistant.subtitle')}</p>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            {ctrl.messages.length > 0 ? (
+              <button
+                type="button"
+                onClick={ctrl.clearChat}
+                className="text-sm font-semibold text-slate-700 hover:text-slate-950 min-h-[44px] px-2 cursor-pointer"
+              >
+                {t('assistant.clearChat')}
+              </button>
+            ) : null}
+            {onToggleCollapse ? (
+              <button
+                type="button"
+                onClick={onToggleCollapse}
+                aria-label={t('assistant.collapsePanel')}
+                title={t('assistant.collapsePanel')}
+                className="hidden lg:inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-slate-700 hover:bg-slate-100 hover:text-slate-950 cursor-pointer"
+              >
+                <PanelLeftClose className="w-5 h-5" />
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        {/* 1. Uyarılar (never clipped, full wrapping) */}
+        <div className="space-y-2.5">
+          <p className="text-sm font-bold text-slate-800">
+            {t('assistant.alertsTitle')}
+          </p>
+          {ctrl.alerts.map((al) => {
+            const style = AlertStyle(al.level);
+            return (
+              <div
+                key={al.id}
+                className={`p-3.5 rounded-xl border flex items-start gap-2.5 ${style.box}`}
+              >
+                {style.icon}
+                <div className="min-w-0 flex-1 break-words">
+                  <p className="text-sm font-bold leading-snug">{al.title}</p>
+                  <p className="text-sm leading-snug mt-0.5 tabular-nums break-words">
+                    {al.body}
+                  </p>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* 2. Hazır Sorular (>= 44px height card buttons) */}
+        <div className="space-y-2">
+          <p className="text-sm font-bold text-slate-800">
+            {t('assistant.quickQuestionsTitle')}
+          </p>
+          <div className="flex flex-col gap-2">
+            {ctrl.quickQuestions.map((q) => (
+              <button
+                key={q}
+                type="button"
+                disabled={ctrl.busy}
+                onClick={() => void ctrl.ask(q)}
+                className="w-full min-h-[44px] px-3.5 py-2.5 text-left text-base font-medium text-slate-900 bg-white border border-slate-300 rounded-xl hover:bg-teal-50 hover:border-teal-700 transition-colors cursor-pointer disabled:opacity-60"
+              >
+                {q}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* 3. Sohbet Geçmişi */}
+        {ctrl.messages.length > 0 ? (
+          <div className="space-y-3 pt-2 border-t border-slate-200">
+            {ctrl.messages.map((msg) => (
+              <div
+                key={msg.id}
+                className={`flex flex-col ${
+                  msg.role === 'user' ? 'items-end' : 'items-start'
+                }`}
+              >
+                <div
+                  className={`max-w-[92%] px-3.5 py-2.5 rounded-2xl text-base leading-snug tabular-nums break-words ${
+                    msg.role === 'user'
+                      ? 'bg-teal-700 text-white'
+                      : 'bg-slate-100 text-slate-900 border border-slate-300'
+                  }`}
+                >
+                  {msg.text}
+                </div>
+                {msg.source ? (
+                  <p className="max-w-[92%] mt-1.5 px-2 text-sm text-slate-700">
+                    {t(msg.source === 'llm' ? 'assistant.sourceLlm' : 'assistant.sourceRules')}
+                    {msg.notice ? ` ${t(`assistant.notice.${msg.notice}`)}` : ''}
+                  </p>
+                ) : null}
+                {msg.steps && msg.steps.length > 0 ? (
+                  <details className="max-w-[92%] w-full mt-1.5 text-sm text-slate-900">
+                    <summary className="min-h-[44px] flex items-center px-2 font-semibold text-teal-900 cursor-pointer">
+                      {t('assistant.stepsTitle')}
+                    </summary>
+                    <ol className="space-y-2 px-2 pb-1">
+                      {msg.steps.map((step, index) => (
+                        <li
+                          key={`${msg.id}-step-${index}`}
+                          className="p-3 bg-white border border-slate-300 rounded-xl break-words"
+                        >
+                          <p className="font-bold">
+                            {t('assistant.stepTool', { number: index + 1, tool: step.tool })}
+                          </p>
+                          {Object.entries(step.args).map(([name, value]) => (
+                            <p key={name} className="text-slate-700">
+                              {name}: {value}
+                            </p>
+                          ))}
+                          <p className="mt-1 whitespace-pre-line tabular-nums">
+                            {step.observation}
+                          </p>
+                        </li>
+                      ))}
+                    </ol>
+                  </details>
+                ) : null}
+                {msg.showQuickChips ? (
+                  <div className="flex flex-col gap-1.5 mt-2 w-full">
+                    {ctrl.quickQuestions.map((q) => (
+                      <button
+                        key={`${msg.id}-${q}`}
+                        type="button"
+                        disabled={ctrl.busy}
+                        onClick={() => void ctrl.ask(q)}
+                        className="w-full min-h-[44px] px-3 py-2 text-left text-sm font-semibold text-teal-900 bg-teal-50 border border-teal-300 rounded-xl hover:bg-teal-100 cursor-pointer disabled:opacity-60"
+                      >
+                        {q}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ))}
+            {ctrl.busy ? (
+              <p role="status" className="px-2 text-base font-semibold text-teal-900 animate-pulse">
+                {t('assistant.thinking')}
+              </p>
+            ) : null}
+            <div ref={bottomRef} />
+          </div>
+        ) : null}
+      </div>
+
+      {/* Sabit Soru Giriş Kutusu */}
+      <form
+        onSubmit={handleSubmit}
+        className="p-3 border-t border-slate-200 bg-slate-50 flex items-center gap-2 shrink-0"
+      >
+        <input
+          ref={inputRef}
+          type="text"
+          value={ctrl.input}
+          onChange={(e) => ctrl.setInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              inputRef.current?.blur();
+            }
+          }}
+          placeholder={t('assistant.inputPlaceholder')}
+          aria-label={t('assistant.inputPlaceholder')}
+          className="flex-1 min-w-0 min-h-[44px] px-3.5 text-base text-slate-900 bg-white border border-slate-300 rounded-xl"
+        />
+        <button
+          type="submit"
+          aria-label={t('assistant.sendButton')}
+          disabled={ctrl.busy}
+          className="min-h-[44px] min-w-[44px] px-3.5 flex items-center justify-center rounded-xl bg-teal-700 text-white hover:bg-teal-800 cursor-pointer shrink-0 disabled:opacity-60"
+        >
+          <Send className="w-5 h-5" />
+        </button>
+      </form>
+      <div className="presentation-hide hidden lg:block px-3 py-1.5 border-t border-slate-200 bg-slate-50 text-[13px] text-slate-700 tabular-nums text-center truncate shrink-0">
+        {ctrl.buildFooterLine}
+      </div>
+    </div>
+  );
+};
+===== features/assistant/AssistantView.tsx SONU =====
+
+===== 8) vite.config.ts (TAMAMINI DEĞİŞTİR) =====
+import tailwindcss from '@tailwindcss/vite';
+import react from '@vitejs/plugin-react';
+import fs from 'fs';
+import path from 'path';
+import {defineConfig, loadEnv} from 'vite';
+import {handleCoachRequest} from './worker/coach';
+
+const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf-8'));
+const commitSha = (process.env.WORKERS_CI_COMMIT_SHA || process.env.CF_PAGES_COMMIT_SHA || 'local').slice(0, 7);
+const branch = process.env.WORKERS_CI_BRANCH || process.env.CF_PAGES_BRANCH || 'local';
+
+export default defineConfig(() => {
+  return {
+    define: {
+      __APP_VERSION__: JSON.stringify(pkg.version),
+      __BUILD_TIME__: JSON.stringify(new Date().toISOString()),
+      __COMMIT_SHA__: JSON.stringify(commitSha),
+      __BRANCH__: JSON.stringify(branch),
+    },
+    plugins: [
+      react(),
+      tailwindcss(),
+      // Yalnız geliştirme sunucusu (AI Studio önizlemesi): /api/coach isteğini
+      // canlıdakiyle AYNI koda verir. Canlıda bu işi worker/index.ts yapar.
+      {
+        name: 'coach-dev-api',
+        apply: 'serve',
+        configureServer(server) {
+          server.middlewares.use('/api/coach', async (req, res) => {
+            const chunks: Buffer[] = [];
+            for await (const chunk of req) {
+              chunks.push(Buffer.from(chunk));
+            }
+            const env = {...loadEnv('development', __dirname, 'GEMINI_'), ...process.env};
+            const response = await handleCoachRequest(
+              new Request('http://localhost/api/coach', {
+                method: req.method,
+                body: req.method === 'POST' ? Buffer.concat(chunks).toString('utf-8') : undefined,
+              }),
+              {GEMINI_API_KEY: env.GEMINI_API_KEY, GEMINI_MODEL: env.GEMINI_MODEL},
+              true
+            );
+            res.statusCode = response.status;
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.end(await response.text());
+          });
+        },
+      },
+      // Copies src/assets into dist/ so root-relative URLs like
+      // "/src/assets/images/..." (e.g. generate_image output) still resolve
+      // in production builds. Do not remove.
+      {
+        name: 'copy-unbundled-src-assets',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          const distDir = path.resolve(__dirname, 'dist');
+          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distAssets = path.resolve(distDir, 'src/assets');
+          if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
+            fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+          }
+        },
+      },
+    ],
+    resolve: {
+      alias: {
+        '@': path.resolve(__dirname, '.'),
+      },
+    },
+    server: {
+      // HMR is disabled in AI Studio via DISABLE_HMR env var.
+      // Do not modify—file watching is disabled to prevent flickering during agent edits.
+      hmr: process.env.DISABLE_HMR !== 'true',
+      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
+      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+    },
+  };
+});
+===== vite.config.ts SONU =====
+
+===== 9) wrangler.json (TAMAMINI DEĞİŞTİR) =====
+{
+  "name": "evbutce-kocu-deneme",
+  "compatibility_date": "2026-12-01",
+  "main": "./worker/index.ts",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  }
+}
+===== wrangler.json SONU =====
+
+===== 10) state/BudgetProvider.tsx (YALNIZ 2 DEĞİŞİKLİK) =====
+a) "RuleBasedAssistant" import satırının yanına şu iki satırı ekle:
+
+import { LlmAssistant } from '../core/assistant/LlmAssistant';
+import { supabase } from '../core/cloud/supabaseClient';
+
+b) "const defaultAssistant: AssistantService = new RuleBasedAssistant();" satırını şununla değiştir:
+
+const defaultAssistant: AssistantService = new LlmAssistant(new RuleBasedAssistant(), async () => {
+  const session = await supabase?.auth.getSession();
+  return session?.data.session?.access_token ?? null;
+});
+===== state/BudgetProvider.tsx SONU =====
+
+===== 11) i18n/tr.json (YALNIZ EKLE) =====
+"assistant" nesnesinin içinde, "stepsTitle" satırından hemen ÖNCE şu satırları ekle:
+
+    "thinking": "Düşünüyorum…",
+    "sourceLlm": "✨ Yapay zekâ cevabı",
+    "sourceRules": "📐 Kural tabanlı cevap.",
+    "notice": {
+      "not_configured": "Yapay zekâ henüz bağlanmadı.",
+      "unauthorized": "Yapay zekâ için giriş yapmanız gerekir.",
+      "quota": "Yapay zekâ kotası doldu, biraz sonra yeniden deneyin.",
+      "upstream": "Yapay zekâya şu an ulaşılamadı."
+    },
+===== i18n/tr.json SONU =====
+
+İŞ BİTİNCE geliştirme sunucusunu yeniden başlat (vite.config.ts değişti).
+
+BİTTİ LİSTESİ (hepsini kontrol et ve sonucu bana kısaca yaz)
+- Uygulama hatasız derleniyor.
+- GEMINI_API_KEY varsa: koça soru sorulunca "Düşünüyorum…" çıkıyor, sonra cevabın altında "✨ Yapay zekâ cevabı" yazıyor.
+- GEMINI_API_KEY yoksa: cevap yine geliyor, altında "📐 Kural tabanlı cevap. Yapay zekâ henüz bağlanmadı." yazıyor.
+- 11 dosya dışında değişen dosya yok.
+- Hiçbir dosyada gerçek API anahtarı yok.

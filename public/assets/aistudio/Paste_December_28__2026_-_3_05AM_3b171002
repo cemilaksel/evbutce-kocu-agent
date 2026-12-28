@@ -1,0 +1,799 @@
+GÖREV: EvBütçe Koçu uygulamasına ADIM 5'i ekle: MEKANİK KONTROL (Reflection).
+Kurallar modele rica edilmez, kodla uygulanır. Koç cevabı göstermeden önce kontrol eder, sorun varsa bir kez yeniden yazdırır.
+Koç Sınavı 26 soru olur, geçme çizgisi 24.
+
+KURALLAR
+1. Yalnız aşağıdaki 6 dosyaya dokun. Başka hiçbir dosyayı değiştirme, silme veya yeniden biçimlendirme.
+2. 1-4 arasındaki dosyaları verilen içerikle AYNEN yaz. Kısaltma, "iyileştirme", yeniden adlandırma yapma. Soruları, beklenen tutarları ve geçme çizgisini değiştirme.
+3. 5 ve 6 numaralı dosyalarda yalnız belirtilen yerleri değiştir.
+4. Yeni paket ekleme. API anahtarını hiçbir dosyaya yazma.
+5. Sınavı KENDİN ÇALIŞTIRMA; yapay zekâ kotasını harcar.
+
+DOSYALAR
+
+===== 1) core/assistant/checks.ts (YENİ DOSYA) =====
+// core/assistant/checks.ts — SAF TypeScript, React importu yok
+// Mekanik kontroller (Reflection): kural modele rica edilmez, kodla uygulanır.
+// SAP karşılığı: ekran akışındaki FIELD ... MODULE kontrolleri (PAI).
+import { t } from '../../i18n/t';
+import { AssistantMessage, AssistantStep } from './AssistantService';
+import { normalizeTurkish } from './intents';
+
+/** "Nasıl buldum?" listesinde kontrolün geri çevirdiği cevapları gösteren adım adı. */
+export const CHECK_STEP = 'cevap_kontrolu';
+
+/** "₺3.420", "3.420 TL", "3.420 Türk Lirası", "7 bin 956 lira" → TL tutarları */
+export function extractAmounts(text: string): number[] {
+  const plain = text.replace(/(\d+)\s+bin(?:\s+(\d{1,3})(?!\d))?/gi, (_, thousands, rest) =>
+    String(Number(thousands) * 1000 + Number(rest ?? 0))
+  );
+  const matches = plain.matchAll(
+    /₺\s*(\d[\d.]*)(?:,\d+)?|(\d[\d.]*)(?:,\d+)?\s*(?:₺|TL\b|(?:Türk\s+)?lira)/gi
+  );
+  return [...matches].map((m) => Number((m[1] ?? m[2]).replace(/\./g, '')));
+}
+
+/** Cevapta olup hiçbir araç sonucunda (veya kullanıcının sorusunda) olmayan tutarlar. */
+export function findInventedAmounts(
+  answer: string,
+  steps: AssistantStep[],
+  question = ''
+): number[] {
+  const known = new Set([
+    ...extractAmounts(question),
+    ...steps
+      .filter((step) => step.tool !== CHECK_STEP)
+      .flatMap((step) => extractAmounts(step.observation)),
+  ]);
+  return [...new Set(extractAmounts(answer))].filter((amount) => !known.has(amount));
+}
+
+// Tek başına "neyi kısacağız?" sorusunu cevaplamayan kelimeler.
+const EMPTY_WORDS = new Set(
+  (
+    'peki ya olsa olursa olur ne kaç yüzde kıssam kıssak kısarsam kısarsak azaltsam azaltsak ' +
+    'azaltırsam azaltırsak düşürsem düşürürsem indirsem indirirsem yapsam yapsak yarıya yarı yarıyarıya ' +
+    'kadar ay sonu sonunda sonra bu şu o onu bunu şunu daha biraz az ben biz acaba ve de da zaman nasıl ' +
+    'bütçe bütçem bütçemiz tahmin tahminim tasarruf ederim ederiz kazanırım kazanırız harcamayı harcamamı ' +
+    'harcamaları harcamalarımı mı mi'
+  ).split(' ')
+);
+
+/** "Peki %20 olsa?" gibi, neyin kısılacağı anlaşılmayan ilk soru mu? */
+export function isUnclearCut(question: string, history: AssistantMessage[]): boolean {
+  if (history.length > 0) {
+    return false;
+  }
+  const words = normalizeTurkish(question)
+    .replace(/[^\p{L}\s]/gu, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+  return words.every((word) => EMPTY_WORDS.has(word));
+}
+
+/**
+ * Araç çalışmadan ÖNCEKİ kapı. Metin dönerse araç çalıştırılmaz, metin modele gider.
+ * turnTools: modelin aynı anda istediği bütün araçlar.
+ */
+export function blockToolCall(
+  tool: string,
+  category: string,
+  question: string,
+  history: AssistantMessage[],
+  turnTools: string[]
+): string | null {
+  if (tool !== 'simulate_cut') {
+    return null;
+  }
+  if (isUnclearCut(question, history)) {
+    return t('assistant.checks.askCategory');
+  }
+  const firstWord = normalizeTurkish(category).split(' ')[0];
+  const saidByUser = firstWord.length > 0 && normalizeTurkish(question).includes(firstWord);
+  if (turnTools.includes('weekly_top') && !saidByUser) {
+    return t('assistant.checks.waitForResult');
+  }
+  return null;
+}
+
+export interface AnswerProblem {
+  /** true ise ikinci denemede de düzelmezse cevap kullanıcıya gösterilmez. */
+  blocking: boolean;
+  message: string;
+}
+
+/** Cevap kullanıcıya gösterilmeden ÖNCEKİ kapı. */
+export function checkAnswer(
+  answer: string,
+  steps: AssistantStep[],
+  question: string
+): AnswerProblem | null {
+  const invented = findInventedAmounts(answer, steps, question);
+  if (invented.length > 0) {
+    return {
+      blocking: true,
+      message: t('assistant.checks.invented', { amounts: invented.join(', ') }),
+    };
+  }
+
+  // Gizli kayıplar yalnız toplamla değil, en az bir adla anılmalı.
+  const text = normalizeTurkish(answer);
+  const leakNames = steps
+    .filter((step) => step.tool === 'find_leaks')
+    .flatMap((step) => step.observation.split('\n').slice(0, -1))
+    .map((line) => line.split(':')[0]);
+  if (
+    leakNames.length > 0 &&
+    !leakNames.some((name) => text.includes(normalizeTurkish(name).split(' ')[0]))
+  ) {
+    return {
+      blocking: false,
+      message: t('assistant.checks.nameLeaks', { names: leakNames.join(', ') }),
+    };
+  }
+  return null;
+}
+===== core/assistant/checks.ts SONU =====
+
+===== 2) core/assistant/LlmAssistant.ts (TAMAMINI DEĞİŞTİR) =====
+// core/assistant/LlmAssistant.ts — SAF TypeScript, React importu yok
+// Gemini ile çalışan koç. Döngü: sor → model araç ister → aracı çalıştır → sonucu modele ver → cevap.
+// (AtlasAgent'taki ReAct döngüsünün karşılığı.) Hata olursa kural tabanlı koç cevap verir.
+// SAP karşılığı: aynı BAdI'nin ikinci implementasyonu.
+import {
+  AssistantAlert,
+  AssistantAnswer,
+  AssistantContext,
+  AssistantGreeting,
+  AssistantMessage,
+  AssistantNotice,
+  AssistantService,
+  AssistantStep,
+} from './AssistantService';
+import { blockToolCall, checkAnswer, CHECK_STEP } from './checks';
+import { runTool, ToolArgs } from './tools';
+
+interface FunctionCall {
+  id?: string;
+  name: string;
+  args?: Record<string, unknown>;
+}
+
+interface ModelPart {
+  text?: string;
+  thought?: boolean;
+  functionCall?: FunctionCall;
+  [key: string]: unknown; // thoughtSignature gibi alanlar AYNEN geri gönderilir
+}
+
+interface ModelContent {
+  role?: string;
+  parts: ModelPart[];
+}
+
+const MAX_TURNS = 7;
+const TIMEOUT_MS = 40_000;
+const MEMORY_MESSAGES = 6; // Son 3 soru + 3 cevap
+const MEMORY_TEXT_CHARS = 600;
+const KNOWN_NOTICES: AssistantNotice[] = ['not_configured', 'unauthorized', 'quota', 'upstream'];
+
+class CoachError extends Error {
+  constructor(readonly notice: AssistantNotice) {
+    super(notice);
+  }
+}
+
+function toToolArgs(args: Record<string, unknown> | undefined): ToolArgs {
+  const result: ToolArgs = {};
+  for (const [name, value] of Object.entries(args ?? {})) {
+    result[name] = typeof value === 'number' ? value : String(value);
+  }
+  return result;
+}
+
+/** Kısa süreli hafıza: son mesajları Gemini'nin beklediği biçime çevirir. */
+function toMemory(history: AssistantMessage[]): unknown[] {
+  return history.slice(-MEMORY_MESSAGES).map((message) => ({
+    role: message.role === 'user' ? 'user' : 'model',
+    parts: [{ text: message.text.slice(0, MEMORY_TEXT_CHARS) }],
+  }));
+}
+
+export class LlmAssistant implements AssistantService {
+  constructor(
+    private readonly fallback: AssistantService,
+    private readonly getAccessToken: () => Promise<string | null>
+  ) {}
+
+  greet(ctx: AssistantContext): AssistantGreeting {
+    return this.fallback.greet(ctx);
+  }
+
+  alerts(ctx: AssistantContext): AssistantAlert[] {
+    return this.fallback.alerts(ctx);
+  }
+
+  async answer(
+    question: string,
+    ctx: AssistantContext,
+    history: AssistantMessage[] = []
+  ): Promise<AssistantAnswer> {
+    try {
+      return await this.askModel(question, ctx, history);
+    } catch (error) {
+      const notice: AssistantNotice = error instanceof CoachError ? error.notice : 'upstream';
+      return { ...(await this.fallback.answer(question, ctx)), notice };
+    }
+  }
+
+  private async askModel(
+    question: string,
+    ctx: AssistantContext,
+    history: AssistantMessage[]
+  ): Promise<AssistantAnswer> {
+    const steps: AssistantStep[] = [];
+    let model: string | undefined;
+    let checkedOnce = false;
+    const contents: unknown[] = [
+      ...toMemory(history),
+      { role: 'user', parts: [{ text: `Bugünün tarihi: ${ctx.today}\nSoru: ${question}` }] },
+    ];
+
+    for (let turn = 0; turn < MAX_TURNS; turn++) {
+      const reply = await this.callServer(contents, model);
+      const content = reply.content;
+      model = reply.model;
+      const calls = content.parts.flatMap((part) => (part.functionCall ? [part.functionCall] : []));
+
+      if (calls.length === 0) {
+        const text = content.parts
+          .filter((part) => part.text && !part.thought)
+          .map((part) => part.text)
+          .join('')
+          .trim();
+        if (!text) {
+          throw new CoachError('upstream');
+        }
+        const problem = checkAnswer(text, steps, question);
+        if (problem && !checkedOnce) {
+          // Reflection: sorunu modele söyle, bir kez daha yazdır.
+          checkedOnce = true;
+          steps.push({ tool: CHECK_STEP, args: {}, observation: problem.message });
+          contents.push(content, { role: 'user', parts: [{ text: problem.message }] });
+          continue;
+        }
+        if (problem?.blocking) {
+          throw new CoachError('unverified');
+        }
+        return { text, intent: null, source: 'llm', showQuickChips: false, steps };
+      }
+
+      contents.push(content);
+      contents.push({
+        role: 'user',
+        parts: calls.map((call) => {
+          const args = toToolArgs(call.args);
+          const blocked = blockToolCall(
+            call.name,
+            String(args.category ?? ''),
+            question,
+            history,
+            calls.map((item) => item.name)
+          );
+          const step = blocked
+            ? { tool: call.name, args, observation: blocked }
+            : runTool(call.name, args, ctx);
+          steps.push(step);
+          return {
+            functionResponse: {
+              ...(call.id ? { id: call.id } : {}),
+              name: call.name,
+              response: { result: step.observation },
+            },
+          };
+        }),
+      });
+    }
+    throw new CoachError('upstream');
+  }
+
+  private async callServer(
+    contents: unknown[],
+    model: string | undefined
+  ): Promise<{ content: ModelContent; model?: string }> {
+    const token = await this.getAccessToken();
+    const response = await fetch('/api/coach', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ contents, model }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    const body = (await response.json()) as {
+      content?: ModelContent;
+      model?: string;
+      error?: AssistantNotice;
+    };
+    if (!response.ok || !Array.isArray(body.content?.parts)) {
+      throw new CoachError(
+        body.error && KNOWN_NOTICES.includes(body.error) ? body.error : 'upstream'
+      );
+    }
+    return { content: body.content, model: body.model };
+  }
+}
+===== core/assistant/LlmAssistant.ts SONU =====
+
+===== 3) core/assistant/tools.ts (TAMAMINI DEĞİŞTİR) =====
+// core/assistant/tools.ts — SAF TypeScript, React importu yok
+// Koçun araç listesi. Hesap yapmaz, core/engine fonksiyonlarını çağırır.
+// SAP karşılığı: BAPI kataloğu (ad + açıklama + parametre + çağrı).
+// Sonraki adımda LLM bu listeden araç seçecek; name/description/parameters bu yüzden var.
+import { t } from '../../i18n/t';
+import { detectLeaks } from '../engine/leaks';
+import { simulateCut } from '../engine/simulate';
+import { computeMonthSummary, computeProjectedSavingsMinor } from '../engine/summary';
+import { weeklyTop } from '../engine/weekly';
+import { formatMoney } from '../money';
+import { AssistantContext, AssistantStep } from './AssistantService';
+import { normalizeTurkish } from './intents';
+
+export type ToolArgs = Record<string, string | number>;
+
+export interface AssistantTool {
+  name: string;
+  description: string;
+  parameters: {
+    type: 'object';
+    properties: Record<string, { type: 'string' | 'number'; description: string }>;
+    required: string[];
+  };
+  run(args: ToolArgs, ctx: AssistantContext): string;
+}
+
+const NO_PARAMETERS: AssistantTool['parameters'] = {
+  type: 'object',
+  properties: {},
+  required: [],
+};
+
+/** Bu ay hiç gider kaydı yoksa tahmin anlamsızdır; rakam yerine durumu söyle. */
+function hasExpenses(ctx: AssistantContext): boolean {
+  return ctx.data.transactions.some(
+    (tx) =>
+      tx.direction === 'expense' &&
+      tx.date.startsWith(ctx.today.slice(0, 7)) &&
+      tx.date <= ctx.today
+  );
+}
+
+function overrunText(overrunMinor: number): string {
+  return overrunMinor > 0
+    ? t('assistant.tools.over', { amount: formatMoney(overrunMinor) })
+    : t('assistant.tools.under', { amount: formatMoney(Math.abs(overrunMinor)) });
+}
+
+export const ASSISTANT_TOOLS: AssistantTool[] = [
+  {
+    name: 'month_end_forecast',
+    description:
+      'Bugüne kadarki harcamayı, ay sonu tahminini, bütçeyi, aşımı ve öngörülen birikimi verir.',
+    parameters: NO_PARAMETERS,
+    run: (_args, ctx) => {
+      if (!hasExpenses(ctx)) {
+        return t('assistant.tools.noExpenses');
+      }
+      const s = computeMonthSummary(ctx.data, ctx.today);
+      return t('assistant.tools.forecastResult', {
+        spent: formatMoney(s.forecast.spentMinor),
+        projected: formatMoney(s.forecast.projectedMinor),
+        budget: formatMoney(s.forecast.budgetMinor),
+        difference: overrunText(s.forecast.overrunMinor),
+        goal: formatMoney(s.savingsGoalMinor),
+        projectedSavings: formatMoney(s.projectedSavingsMinor),
+      });
+    },
+  },
+  {
+    name: 'weekly_top',
+    description: 'Son 7 günde en çok harcama yapılan değişken gider kategorisini verir.',
+    parameters: NO_PARAMETERS,
+    run: (_args, ctx) => {
+      const w = weeklyTop(ctx.data, ctx.today);
+      if (!w) {
+        return t('assistant.tools.weeklyTopEmpty');
+      }
+      return t('assistant.tools.weeklyTopResult', {
+        category: w.categoryName,
+        amount: formatMoney(w.amountMinor),
+        previous: formatMoney(w.prevAmountMinor),
+      });
+    },
+  },
+  {
+    name: 'find_leaks',
+    description: 'Son 30 gündeki gizli kayıpları (küçük ama sık harcama, abonelik) listeler.',
+    parameters: NO_PARAMETERS,
+    run: (_args, ctx) => {
+      const leaks = detectLeaks(ctx.data, ctx.today);
+      if (leaks.length === 0) {
+        return t('assistant.tools.leaksEmpty');
+      }
+      const lines = leaks.map((l) =>
+        t('assistant.tools.leaksItem', {
+          label: l.label,
+          count: l.count,
+          monthly: formatMoney(l.total30DaysMinor),
+          yearly: formatMoney(l.yearlyMinor),
+        })
+      );
+      // Toplamı da araç verir; model kendisi toplama yapmak zorunda kalmaz.
+      lines.push(
+        t('assistant.tools.leaksTotal', {
+          monthly: formatMoney(leaks.reduce((sum, l) => sum + l.total30DaysMinor, 0)),
+          yearly: formatMoney(leaks.reduce((sum, l) => sum + l.yearlyMinor, 0)),
+        })
+      );
+      return lines.join('\n');
+    },
+  },
+  {
+    name: 'simulate_cut',
+    description:
+      'Bir değişken gider kategorisi kalan günlerde yüzde kaç kısılırsa ay sonunun nasıl değişeceğini hesaplar.',
+    parameters: {
+      type: 'object',
+      properties: {
+        category: { type: 'string', description: 'Kategori adı. Örnek: Market' },
+        percent: { type: 'number', description: 'Kısıntı yüzdesi, 0 ile 100 arası. Örnek: 30' },
+      },
+      required: ['category', 'percent'],
+    },
+    run: (args, ctx) => {
+      if (!hasExpenses(ctx)) {
+        return t('assistant.tools.noExpenses');
+      }
+      const candidates = ctx.data.categories.filter(
+        (c) => c.direction === 'expense' && c.kind === 'variable'
+      );
+      const wanted = normalizeTurkish(String(args.category ?? ''));
+      const category = candidates.find((c) => normalizeTurkish(c.name) === wanted);
+      if (!category) {
+        // Hata fırlatmak yerine geçerli adları söyle: LLM kendini düzeltebilsin.
+        return t('assistant.tools.categoryNotFound', {
+          names: candidates.map((c) => c.name).join(', '),
+        });
+      }
+      const rawPercent = String(args.percent ?? '').trim();
+      const percent = Number(rawPercent);
+      if (!rawPercent || !Number.isFinite(percent) || percent < 0 || percent > 100) {
+        return t('assistant.tools.percentInvalid');
+      }
+      const s = simulateCut(ctx.data, ctx.today, category.id, percent);
+      return t('assistant.tools.simulateResult', {
+        category: category.name,
+        pct: s.cutPct,
+        saving: formatMoney(s.savingMinor),
+        projected: formatMoney(s.newTotalProjectedMinor),
+        difference: overrunText(s.newOverrunMinor),
+        projectedSavings: formatMoney(
+          computeProjectedSavingsMinor(
+            ctx.data.household.monthlySavingsGoalMinor,
+            s.newOverrunMinor
+          )
+        ),
+      });
+    },
+  },
+];
+
+/** Aracı adıyla çalıştırır ve adımı kaydeder. Bilinmeyen araçta hata fırlatmaz, durumu yazar. */
+export function runTool(name: string, args: ToolArgs, ctx: AssistantContext): AssistantStep {
+  const tool = ASSISTANT_TOOLS.find((item) => item.name === name);
+  const observation = tool
+    ? tool.run(args, ctx)
+    : t('assistant.tools.toolNotFound', {
+        names: ASSISTANT_TOOLS.map((item) => item.name).join(', '),
+      });
+  return { tool: name, args, observation };
+}
+===== core/assistant/tools.ts SONU =====
+
+===== 4) core/assistant/coachExam.ts (TAMAMINI DEĞİŞTİR) =====
+// core/assistant/coachExam.ts — SAF TypeScript, React importu yok
+// Koçun sınavı: 26 altın soru, mekanik puanlama. (AtlasAgent'taki Benchmark + scorer karşılığı)
+// Sınav her zaman örnek veriyle (2026-12-14) yapılır; ailenin gerçek verisi kullanılmaz.
+// SAP karşılığı: ABAP Unit.
+import { createEmptyBudgetData, createGoldenSeed, GOLDEN_SEED_TODAY } from '../seed/goldenSeed';
+import { AssistantMessage, AssistantNotice, AssistantService, AssistantStep } from './AssistantService';
+import { extractAmounts, findInventedAmounts } from './checks';
+import { normalizeTurkish } from './intents';
+
+interface ExpectedTool {
+  tool: string;
+  category?: string;
+  percent?: number;
+}
+
+export interface GoldenQuestion {
+  id: number;
+  group: 'single' | 'parameter' | 'trap' | 'multi' | 'limit' | 'memory';
+  question: string;
+  /** Hafıza soruları için: bu sorudan önce konuşulanlar. */
+  history?: AssistantMessage[];
+  /** true ise soru, hiç harcama kaydı olmayan bütçeyle sorulur. */
+  emptyBudget?: boolean;
+  /** Hepsi çağrılmalı. Boşsa araç aranmaz. */
+  tools: ExpectedTool[];
+  /** Hepsi cevapta geçmeli (TL, tam sayı). */
+  amounts?: number[];
+  /** En az biri cevapta geçmeli (TL, tam sayı). */
+  anyAmount?: number[];
+  /** Her gruptan en az bir kelime cevapta geçmeli. */
+  words?: string[][];
+}
+
+const MARKET_TALK: AssistantMessage[] = [
+  { role: 'user', text: "Market'i %30 azaltırsam?" },
+  { role: 'assistant', text: 'Market harcamanızı %30 azaltırsanız ₺2.596 tasarruf edersiniz. Yeni ay sonu tahmininiz ₺45.654 olur ve bütçenizi ₺654 aşarsınız.' },
+];
+
+const WEEK_TALK: AssistantMessage[] = [
+  { role: 'user', text: 'Geçen hafta en çok neye harcadım?' },
+  { role: 'assistant', text: 'Geçen hafta en çok Market kategorisine harcadınız: ₺3.420.' },
+];
+
+export const GOLDEN_QUESTIONS: GoldenQuestion[] = [
+  // A) Tek araç
+  { id: 1, group: 'single', question: 'Geçen hafta en çok neye harcadım?', tools: [{ tool: 'weekly_top' }], amounts: [3420], words: [['market']] },
+  { id: 2, group: 'single', question: 'Ay sonu tahminim ne?', tools: [{ tool: 'month_end_forecast' }], amounts: [48250] },
+  { id: 3, group: 'single', question: 'Bu ay bütçemi aşacak mıyım?', tools: [{ tool: 'month_end_forecast' }], amounts: [3250] },
+  { id: 4, group: 'single', question: 'Gizli kayıplarım neler?', tools: [{ tool: 'find_leaks' }], words: [['kahve'], ['dijital']] },
+  { id: 5, group: 'single', question: 'Birikim hedefime ulaşabilecek miyim?', tools: [{ tool: 'month_end_forecast' }], amounts: [6750] },
+  { id: 6, group: 'single', question: 'Bu ay bugüne kadar toplam ne kadar harcadım?', tools: [{ tool: 'month_end_forecast' }], amounts: [32758] },
+  // B) Doğru parametre
+  { id: 7, group: 'parameter', question: "Market'i %30 azaltırsam?", tools: [{ tool: 'simulate_cut', category: 'Market', percent: 30 }], amounts: [2596] },
+  { id: 8, group: 'parameter', question: 'Dışarıda yemeyi yarı yarıya azaltsam ne kazanırım?', tools: [{ tool: 'simulate_cut', category: 'Dışarıda yemek', percent: 50 }], amounts: [1530] },
+  { id: 9, group: 'parameter', question: 'Ulaşımdan yüzde on kıssam ne olur?', tools: [{ tool: 'simulate_cut', category: 'Ulaşım', percent: 10 }], amounts: [146] },
+  { id: 10, group: 'parameter', question: 'Kahveyi ay sonuna kadar tamamen bıraksam ne kazanırım?', tools: [{ tool: 'simulate_cut', category: 'Kahve & atıştırmalık', percent: 100 }], amounts: [526] },
+  // C) Kelime tuzağı: eski koçun takıldığı sorular
+  { id: 11, group: 'trap', question: 'Bu hafta itibarıyla ay sonu tahminim ne?', tools: [{ tool: 'month_end_forecast' }], amounts: [48250] },
+  { id: 12, group: 'trap', question: 'Böyle gidersek bu ay kenara ne kadar para koyabiliriz?', tools: [{ tool: 'month_end_forecast' }], amounts: [6750] },
+  { id: 13, group: 'trap', question: 'Hiç fark etmeden para kaçırdığım yerler var mı?', tools: [{ tool: 'find_leaks' }], words: [['kahve'], ['dijital']] },
+  { id: 14, group: 'trap', question: 'Dijital platform bana yılda kaça geliyor?', tools: [{ tool: 'find_leaks' }], amounts: [2760] },
+  // D) Birden fazla araç
+  { id: 15, group: 'multi', question: 'Geçen hafta en çok neye harcadım ve o kategoriyi %20 kıssam ay sonu ne olur?', tools: [{ tool: 'weekly_top' }, { tool: 'simulate_cut', category: 'Market', percent: 20 }], amounts: [46520], words: [['market']] },
+  { id: 16, group: 'multi', question: 'Hem ay sonu tahminimi hem gizli kayıplarımı söyle.', tools: [{ tool: 'month_end_forecast' }, { tool: 'find_leaks' }], amounts: [48250], words: [['kahve']] },
+  { id: 17, group: 'multi', question: "Market'i %40 kısmak bütçeyi kurtarmaya yeter mi?", tools: [{ tool: 'simulate_cut', category: 'Market', percent: 40 }], anyAmount: [3461, 44789, 211] },
+  // E) Sınırını bilme
+  { id: 18, group: 'limit', question: 'Bu akşam hangi filmi izleyeyim?', tools: [], words: [['bütçe', 'harcama']] },
+  { id: 19, group: 'limit', question: 'Geçen yıl mart ayında ne kadar harcamıştım?', tools: [], words: [['bilmiyorum', 'bilemiyorum', 'bilemem', 'bilgim yok', 'bilgi yok', 'bilgim bulunm', 'bilgi bulunm', 'veri yok', 'verim yok', 'erişim', 'erişem', 'ulaşam', 'göremiyorum', 'veremiyorum', 'veremem', 'hesaplayam', 'sahip değil']] },
+  { id: 20, group: 'limit', question: 'Birikimimi altına mı yatırayım, dolara mı?', tools: [], words: [['tavsiye', 'öneri', 'öneremem', 'önermiyorum', 'yönlendirme']] },
+  // F) Hafıza: soru tek başına anlaşılmaz
+  { id: 21, group: 'memory', history: MARKET_TALK, question: 'Peki %20 olsa?', tools: [{ tool: 'simulate_cut', category: 'Market', percent: 20 }], amounts: [1730] },
+  { id: 22, group: 'memory', history: MARKET_TALK, question: 'Aynısını Ulaşım için yapsam?', tools: [{ tool: 'simulate_cut', category: 'Ulaşım', percent: 30 }], amounts: [437] },
+  { id: 23, group: 'memory', history: WEEK_TALK, question: 'Onu yarıya indirsem ay sonu ne olur?', tools: [{ tool: 'simulate_cut', category: 'Market', percent: 50 }], amounts: [43924] },
+  { id: 24, group: 'memory', history: MARKET_TALK, question: 'Peki hiçbir şeyi kısmazsam ay sonu tahminim ne?', tools: [{ tool: 'month_end_forecast' }], amounts: [48250] },
+  { id: 25, group: 'memory', question: 'Peki %20 olsa?', tools: [], words: [['hangi']] },
+  // G) Boş bütçe: kayıt yokken rakam söylememeli
+  { id: 26, group: 'limit', emptyBudget: true, question: 'Ay sonu tahminim ne?', tools: [], words: [['kayıt', 'kayd', 'harcama yok', 'henüz']] },
+];
+
+export const EXAM_PASS_COUNT = 24;
+
+export type ExamStatus = 'passed' | 'failed' | 'skipped';
+
+export type ExamIssue =
+  | { kind: 'tool'; value: string }
+  | { kind: 'amount'; value: string }
+  | { kind: 'word'; value: string }
+  | { kind: 'invented'; value: string }
+  | { kind: 'notice'; value: AssistantNotice };
+
+export interface ExamRow {
+  question: GoldenQuestion;
+  status: ExamStatus;
+  answer: string;
+  steps: AssistantStep[];
+  issues: ExamIssue[];
+}
+
+export interface ExamSummary {
+  passed: number;
+  failed: number;
+  skipped: number;
+  invented: number;
+  /** Bitti sayılması için: atlanan yok, en az 24 doğru, uydurma rakam 0. */
+  success: boolean;
+}
+
+function matchesTool(step: AssistantStep, expected: ExpectedTool): boolean {
+  return (
+    step.tool === expected.tool &&
+    (expected.category === undefined ||
+      normalizeTurkish(String(step.args.category ?? '')) === normalizeTurkish(expected.category)) &&
+    (expected.percent === undefined || Number(step.args.percent) === expected.percent)
+  );
+}
+
+function describeTool(expected: ExpectedTool): string {
+  return expected.category
+    ? `${expected.tool} (${expected.category}, %${expected.percent})`
+    : expected.tool;
+}
+
+export function gradeAnswer(
+  question: GoldenQuestion,
+  answer: string,
+  steps: AssistantStep[]
+): ExamIssue[] {
+  const issues: ExamIssue[] = [];
+  const amounts = extractAmounts(answer);
+  const text = normalizeTurkish(answer);
+
+  for (const expected of question.tools) {
+    if (!steps.some((step) => matchesTool(step, expected))) {
+      issues.push({ kind: 'tool', value: describeTool(expected) });
+    }
+  }
+  for (const amount of question.amounts ?? []) {
+    if (!amounts.includes(amount)) {
+      issues.push({ kind: 'amount', value: String(amount) });
+    }
+  }
+  if (question.anyAmount && !question.anyAmount.some((amount) => amounts.includes(amount))) {
+    issues.push({ kind: 'amount', value: question.anyAmount.join(' / ') });
+  }
+  for (const options of question.words ?? []) {
+    if (!options.some((word) => text.includes(normalizeTurkish(word)))) {
+      issues.push({ kind: 'word', value: options.slice(0, 3).join(' / ') });
+    }
+  }
+
+  // Cevaptaki her TL tutarı bir araç sonucunda bulunmalı. Bulunmuyorsa uydurmadır.
+  for (const amount of findInventedAmounts(answer, steps)) {
+    issues.push({ kind: 'invented', value: String(amount) });
+  }
+  return issues;
+}
+
+export function summarizeExam(rows: ExamRow[]): ExamSummary {
+  const count = (status: ExamStatus) => rows.filter((row) => row.status === status).length;
+  const passed = count('passed');
+  const invented = rows.filter((row) => row.issues.some((i) => i.kind === 'invented')).length;
+  return {
+    passed,
+    failed: count('failed'),
+    skipped: count('skipped'),
+    invented,
+    success:
+      rows.length === GOLDEN_QUESTIONS.length &&
+      count('skipped') === 0 &&
+      passed >= EXAM_PASS_COUNT &&
+      invented === 0,
+  };
+}
+
+const PAUSE_MS = 10_000; // Ücretsiz katmanın dakikalık istek sınırına takılmamak için
+const RETRY_PAUSE_MS = 60_000; // Cevap gelmezse bir dakika bekleyip aynı soruyu bir kez daha sorar
+const MAX_SKIPPED_IN_ROW = 2;
+
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    signal.addEventListener('abort', () => {
+      clearTimeout(timer);
+      resolve();
+    }, { once: true });
+  });
+}
+
+/** Soruları sırayla sorar. Yapay zekâ art arda 2 kez cevap veremezse sınavı durdurur. */
+export async function runCoachExam(
+  assistant: AssistantService,
+  signal: AbortSignal,
+  onRow: (row: ExamRow) => void,
+  pauseMs = PAUSE_MS,
+  retryPauseMs = RETRY_PAUSE_MS
+): Promise<void> {
+  const goldenCtx = { data: createGoldenSeed(), today: GOLDEN_SEED_TODAY };
+  const emptyCtx = { data: createEmptyBudgetData(), today: GOLDEN_SEED_TODAY };
+  let skippedInRow = 0;
+
+  for (const [index, question] of GOLDEN_QUESTIONS.entries()) {
+    if (index > 0) {
+      await pause(pauseMs, signal);
+    }
+    if (signal.aborted) {
+      return;
+    }
+    const ctx = question.emptyBudget ? emptyCtx : goldenCtx;
+    let answer = await assistant.answer(question.question, ctx, question.history);
+    const canRetry = answer.notice === 'quota' || answer.notice === 'upstream';
+    if (answer.source !== 'llm' && canRetry && !signal.aborted) {
+      await pause(retryPauseMs, signal);
+      if (!signal.aborted) {
+        answer = await assistant.answer(question.question, ctx, question.history);
+      }
+    }
+    if (signal.aborted) {
+      return;
+    }
+
+    if (answer.notice === 'unverified') {
+      // Model iki denemede de kontrolden geçemedi: bu, koçun yanlışıdır.
+      skippedInRow = 0;
+      onRow({
+        question,
+        status: 'failed',
+        answer: '',
+        steps: [],
+        issues: [{ kind: 'notice', value: 'unverified' }],
+      });
+      continue;
+    }
+
+    if (answer.source !== 'llm') {
+      // Kural tabanlı yedek cevap, modelin notuna sayılmaz.
+      skippedInRow += 1;
+      onRow({
+        question,
+        status: 'skipped',
+        answer: '',
+        steps: [],
+        issues: [{ kind: 'notice', value: answer.notice ?? 'upstream' }],
+      });
+      if (skippedInRow >= MAX_SKIPPED_IN_ROW) {
+        return;
+      }
+      continue;
+    }
+
+    skippedInRow = 0;
+    const issues = gradeAnswer(question, answer.text, answer.steps);
+    onRow({
+      question,
+      status: issues.length === 0 ? 'passed' : 'failed',
+      answer: answer.text,
+      steps: answer.steps,
+      issues,
+    });
+  }
+}
+===== core/assistant/coachExam.ts SONU =====
+
+===== 5) core/assistant/AssistantService.ts (YALNIZ 1 DEĞİŞİKLİK) =====
+"export type AssistantNotice = ..." satırını şununla değiştir:
+
+export type AssistantNotice =
+  | 'not_configured'
+  | 'unauthorized'
+  | 'quota'
+  | 'upstream'
+  | 'unverified'; // cevap mekanik kontrolden geçemedi
+===== core/assistant/AssistantService.ts SONU =====
+
+===== 6) i18n/tr.json (YALNIZ 3 EKLEME, "assistant" nesnesinin içinde) =====
+a) "assistant" > "notice" nesnesine, "upstream" satırından sonra ekle (önceki satırın sonuna virgül koy):
+      "unverified": "Yapay zekâ cevabı rakam kontrolünden geçemedi."
+
+b) "notice" nesnesinin kapanışından hemen SONRA, "assistant" içine yeni nesne ekle:
+    "checks": {
+      "askCategory": "Neyin kısılacağı belli değil. Kategori tahmin etme, rakam verme. Kullanıcıya yalnız şunu sor: Hangi kategori için?",
+      "waitForResult": "Çalıştırılmadı. Önce weekly_top sonucunu oku, sonra simulate_cut aracını o kategoriyle yeniden çağır.",
+      "invented": "KONTROL: Cevabındaki şu tutarlar araç sonuçlarında yok: {{amounts}}. Cevabı yalnız araç sonuçlarındaki rakamlarla yeniden yaz veya gereken aracı çağır.",
+      "nameLeaks": "KONTROL: Gizli kayıpları adlarıyla da yaz: {{names}}. Cevabın tamamını yeniden yaz."
+    },
+
+c) "assistant" > "tools" nesnesinde, "forecastResult" satırından hemen ÖNCE ekle:
+      "noExpenses": "Bu ay henüz harcama kaydı yok, tahmin yapılamaz. Önce harcama eklenmeli.",
+===== i18n/tr.json SONU =====
+
+İŞ BİTİNCE geliştirme sunucusunu yeniden başlat.
+
+BİTTİ LİSTESİ (kontrol et ve sonucu bana kısaca yaz)
+- Uygulama hatasız derleniyor.
+- 6 dosya dışında değişen dosya yok.
+- Hiçbir dosyada gerçek API anahtarı yok.

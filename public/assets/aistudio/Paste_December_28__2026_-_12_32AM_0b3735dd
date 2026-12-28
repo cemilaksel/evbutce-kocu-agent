@@ -1,0 +1,990 @@
+GÖREV: EvBütçe Koçu uygulamasına ADIM 1'i ekle: araç listesi ve "Nasıl buldum?" bölümü.
+Bu adımda LLM ÇAĞRISI YOK. Koç kural tabanlı kalır ve verdiği cevap metinleri DEĞİŞMEZ.
+
+KURALLAR
+1. Yalnız aşağıdaki 6 dosyaya dokun. Başka hiçbir dosyayı değiştirme, silme veya yeniden biçimlendirme.
+2. İlk 5 dosyayı verilen içerikle AYNEN yaz. Kısaltma, "iyileştirme", yeniden adlandırma yapma.
+3. i18n/tr.json dosyasında yalnız belirtilen satırları EKLE. Diğer satırlar aynen kalsın.
+4. Yeni paket ekleme. package.json, wrangler.json, .npmrc, YAYIN.txt, state/, core/cloud/, core/engine/, core/repository/ dosyalarına dokunma.
+5. API anahtarı isteme ve kullanma.
+
+DOSYALAR
+
+===== 1) core/assistant/tools.ts (YENİ DOSYA) =====
+// core/assistant/tools.ts — SAF TypeScript, React importu yok
+// Koçun araç listesi. Hesap yapmaz, core/engine fonksiyonlarını çağırır.
+// SAP karşılığı: BAPI kataloğu (ad + açıklama + parametre + çağrı).
+// Sonraki adımda LLM bu listeden araç seçecek; name/description/parameters bu yüzden var.
+import { t } from '../../i18n/t';
+import { detectLeaks } from '../engine/leaks';
+import { simulateCut } from '../engine/simulate';
+import { computeMonthSummary } from '../engine/summary';
+import { weeklyTop } from '../engine/weekly';
+import { formatMoney } from '../money';
+import { AssistantContext, AssistantStep } from './AssistantService';
+import { normalizeTurkish } from './intents';
+
+export type ToolArgs = Record<string, string | number>;
+
+export interface AssistantTool {
+  name: string;
+  description: string;
+  parameters: {
+    type: 'object';
+    properties: Record<string, { type: 'string' | 'number'; description: string }>;
+    required: string[];
+  };
+  run(args: ToolArgs, ctx: AssistantContext): string;
+}
+
+const NO_PARAMETERS: AssistantTool['parameters'] = {
+  type: 'object',
+  properties: {},
+  required: [],
+};
+
+function overrunText(overrunMinor: number): string {
+  return overrunMinor > 0
+    ? t('assistant.tools.over', { amount: formatMoney(overrunMinor) })
+    : t('assistant.tools.under', { amount: formatMoney(Math.abs(overrunMinor)) });
+}
+
+export const ASSISTANT_TOOLS: AssistantTool[] = [
+  {
+    name: 'month_end_forecast',
+    description:
+      'Bugüne kadarki harcamayı, ay sonu tahminini, bütçeyi, aşımı ve öngörülen birikimi verir.',
+    parameters: NO_PARAMETERS,
+    run: (_args, ctx) => {
+      const s = computeMonthSummary(ctx.data, ctx.today);
+      return t('assistant.tools.forecastResult', {
+        spent: formatMoney(s.forecast.spentMinor),
+        projected: formatMoney(s.forecast.projectedMinor),
+        budget: formatMoney(s.forecast.budgetMinor),
+        difference: overrunText(s.forecast.overrunMinor),
+        goal: formatMoney(s.savingsGoalMinor),
+        projectedSavings: formatMoney(s.projectedSavingsMinor),
+      });
+    },
+  },
+  {
+    name: 'weekly_top',
+    description: 'Son 7 günde en çok harcama yapılan değişken gider kategorisini verir.',
+    parameters: NO_PARAMETERS,
+    run: (_args, ctx) => {
+      const w = weeklyTop(ctx.data, ctx.today);
+      if (!w) {
+        return t('assistant.tools.weeklyTopEmpty');
+      }
+      return t('assistant.tools.weeklyTopResult', {
+        category: w.categoryName,
+        amount: formatMoney(w.amountMinor),
+        previous: formatMoney(w.prevAmountMinor),
+      });
+    },
+  },
+  {
+    name: 'find_leaks',
+    description: 'Son 30 gündeki gizli kayıpları (küçük ama sık harcama, abonelik) listeler.',
+    parameters: NO_PARAMETERS,
+    run: (_args, ctx) => {
+      const leaks = detectLeaks(ctx.data, ctx.today);
+      if (leaks.length === 0) {
+        return t('assistant.tools.leaksEmpty');
+      }
+      return leaks
+        .map((l) =>
+          t('assistant.tools.leaksItem', {
+            label: l.label,
+            count: l.count,
+            monthly: formatMoney(l.total30DaysMinor),
+            yearly: formatMoney(l.yearlyMinor),
+          })
+        )
+        .join('\n');
+    },
+  },
+  {
+    name: 'simulate_cut',
+    description:
+      'Bir değişken gider kategorisi kalan günlerde yüzde kaç kısılırsa ay sonunun nasıl değişeceğini hesaplar.',
+    parameters: {
+      type: 'object',
+      properties: {
+        category: { type: 'string', description: 'Kategori adı. Örnek: Market' },
+        percent: { type: 'number', description: 'Kısıntı yüzdesi, 0 ile 100 arası. Örnek: 30' },
+      },
+      required: ['category', 'percent'],
+    },
+    run: (args, ctx) => {
+      const candidates = ctx.data.categories.filter(
+        (c) => c.direction === 'expense' && c.kind === 'variable'
+      );
+      const wanted = normalizeTurkish(String(args.category ?? ''));
+      const category = candidates.find((c) => normalizeTurkish(c.name) === wanted);
+      if (!category) {
+        // Hata fırlatmak yerine geçerli adları söyle: LLM kendini düzeltebilsin.
+        return t('assistant.tools.categoryNotFound', {
+          names: candidates.map((c) => c.name).join(', '),
+        });
+      }
+      const rawPercent = String(args.percent ?? '').trim();
+      const percent = Number(rawPercent);
+      if (!rawPercent || !Number.isFinite(percent) || percent < 0 || percent > 100) {
+        return t('assistant.tools.percentInvalid');
+      }
+      const s = simulateCut(ctx.data, ctx.today, category.id, percent);
+      return t('assistant.tools.simulateResult', {
+        category: category.name,
+        pct: s.cutPct,
+        saving: formatMoney(s.savingMinor),
+        projected: formatMoney(s.newTotalProjectedMinor),
+        difference: overrunText(s.newOverrunMinor),
+      });
+    },
+  },
+];
+
+/** Aracı adıyla çalıştırır ve adımı kaydeder. Bilinmeyen araçta hata fırlatmaz, durumu yazar. */
+export function runTool(name: string, args: ToolArgs, ctx: AssistantContext): AssistantStep {
+  const tool = ASSISTANT_TOOLS.find((item) => item.name === name);
+  const observation = tool
+    ? tool.run(args, ctx)
+    : t('assistant.tools.toolNotFound', {
+        names: ASSISTANT_TOOLS.map((item) => item.name).join(', '),
+      });
+  return { tool: name, args, observation };
+}
+===== core/assistant/tools.ts SONU =====
+
+===== 2) core/assistant/AssistantService.ts (TAMAMINI DEĞİŞTİR) =====
+// core/assistant/AssistantService.ts — SAF TypeScript, React importu yok
+import { StatusLevel } from '../engine/summary';
+import { BudgetData } from '../types';
+
+export type AssistantIntent =
+  | 'weeklyTop'
+  | 'forecast'
+  | 'leaks'
+  | 'savings'
+  | 'simulate'
+  | 'help';
+
+export interface AssistantContext {
+  data: BudgetData;
+  today: string;
+}
+
+export interface AssistantGreeting {
+  headline: string;
+  weeklyLine: string;
+  forecastLine: string;
+}
+
+export interface AssistantAlert {
+  id: string;
+  level: StatusLevel;
+  title: string;
+  body: string;
+}
+
+/** Koçun attığı tek adım: hangi araç, hangi parametre, ne döndü (trajectory). */
+export interface AssistantStep {
+  tool: string;
+  args: Record<string, string | number>;
+  observation: string;
+}
+
+export interface AssistantAnswer {
+  text: string;
+  intent: AssistantIntent;
+  showQuickChips: boolean;
+  steps: AssistantStep[];
+}
+
+export interface AssistantService {
+  greet(ctx: AssistantContext): AssistantGreeting;
+  alerts(ctx: AssistantContext): AssistantAlert[];
+  answer(question: string, ctx: AssistantContext): AssistantAnswer;
+}
+===== core/assistant/AssistantService.ts SONU =====
+
+===== 3) core/assistant/RuleBasedAssistant.ts (TAMAMINI DEĞİŞTİR) =====
+// core/assistant/RuleBasedAssistant.ts — SAF TypeScript, React importu yok
+import { t } from '../../i18n/t';
+import { formatDateTr } from '../dates';
+import { requiredCutPct, simulateCut } from '../engine/simulate';
+import { computeMonthSummary } from '../engine/summary';
+import { formatMoney } from '../money';
+import { withDativeSuffix } from '../turkish';
+import { Category } from '../types';
+import {
+  AssistantAlert,
+  AssistantAnswer,
+  AssistantContext,
+  AssistantGreeting,
+  AssistantIntent,
+  AssistantService,
+  AssistantStep,
+} from './AssistantService';
+import { detectIntent, extractSimulateParams } from './intents';
+import { runTool } from './tools';
+
+function formatChangeText(changePct: number | null): string {
+  if (changePct === null) {
+    return t('insights.weeklyTopNew');
+  }
+  if (changePct > 0) {
+    return t('insights.weeklyChangeUp', { pct: changePct });
+  }
+  if (changePct < 0) {
+    return t('insights.weeklyChangeDown', { pct: Math.abs(changePct) });
+  }
+  return t('insights.weeklyChangeFlat');
+}
+
+export class RuleBasedAssistant implements AssistantService {
+  greet(ctx: AssistantContext): AssistantGreeting {
+    const summary = computeMonthSummary(ctx.data, ctx.today);
+
+    const headline = t('assistant.greetingHello', {
+      household: ctx.data.household.name,
+      date: formatDateTr(ctx.today),
+    });
+
+    const weeklyLine = summary.weeklyTop
+      ? t('insights.weeklyTopLine', {
+          emoji: summary.weeklyTop.categoryEmoji,
+          categoryWithSuffix: withDativeSuffix(summary.weeklyTop.categoryName),
+          amount: formatMoney(summary.weeklyTop.amountMinor),
+          change: formatChangeText(summary.weeklyTop.changePct),
+        })
+      : t('insights.weeklyTopEmpty');
+
+    let forecastLine: string;
+    if (summary.expenseMinor === 0) {
+      forecastLine = t('insights.forecastNoData');
+    } else if (summary.forecast.overrunMinor > 0) {
+      forecastLine = t('insights.forecastOverrunLine', {
+        overrun: formatMoney(summary.forecast.overrunMinor),
+        goal: formatMoney(summary.savingsGoalMinor),
+        projectedSavings: formatMoney(summary.projectedSavingsMinor),
+      });
+    } else {
+      forecastLine = t('insights.forecastSafeLine', {
+        remaining: formatMoney(Math.abs(summary.forecast.overrunMinor)),
+        goal: formatMoney(summary.savingsGoalMinor),
+      });
+    }
+
+    return {
+      headline,
+      weeklyLine,
+      forecastLine,
+    };
+  }
+
+  alerts(ctx: AssistantContext): AssistantAlert[] {
+    const summary = computeMonthSummary(ctx.data, ctx.today);
+    const list: AssistantAlert[] = [];
+
+    // 1. Aşım tahmini uyarısı
+    if (summary.forecast.overrunMinor > 0) {
+      list.push({
+        id: 'alert-overrun',
+        level: 'red',
+        title: t('assistant.alertOverrunTitle'),
+        body: t('assistant.alertOverrunBody', {
+          overrun: formatMoney(summary.forecast.overrunMinor),
+        }),
+      });
+    }
+
+    // 2. Limitin %80'ini geçen değişken kategori veya limiti aşan (kırmızı) kategori
+    // Sabit giderler hiçbir zaman sarı uyarı olarak eklenmez.
+    const alertCategory =
+      summary.categories.find(
+        (c) =>
+          c.category.kind === 'variable' &&
+          (c.status === 'red' || c.status === 'amber')
+      ) ??
+      summary.categories.find(
+        (c) => c.category.kind === 'fixed' && c.status === 'red'
+      );
+
+    if (alertCategory && list.length < 3) {
+      const alertLevel =
+        alertCategory.category.kind === 'fixed' ? 'red' : alertCategory.status;
+      if (alertLevel === 'red') {
+        list.push({
+          id: `alert-cat-${alertCategory.category.id}`,
+          level: 'red',
+          title: t('assistant.alertCategoryOverrunTitle'),
+          body: t('assistant.alertCategoryOverrunBody', {
+            emoji: alertCategory.category.emoji,
+            category: alertCategory.category.name,
+            projected: formatMoney(alertCategory.projectedMinor),
+            limit: formatMoney(alertCategory.limitMinor),
+            overrun: formatMoney(alertCategory.overrunMinor),
+          }),
+        });
+      } else {
+        list.push({
+          id: `alert-cat-${alertCategory.category.id}`,
+          level: alertLevel,
+          title: t('assistant.alertNearLimitTitle'),
+          body: t('assistant.alertNearLimitBody', {
+            emoji: alertCategory.category.emoji,
+            category: alertCategory.category.name,
+            pct: alertCategory.spentPctOfLimit,
+            spent: formatMoney(alertCategory.spentMinor),
+            limit: formatMoney(alertCategory.limitMinor),
+          }),
+        });
+      }
+    }
+
+    // 3. En yüksek yıllık gizli kayıp
+    if (summary.leaks.length > 0 && list.length < 3) {
+      const topLeak = summary.leaks[0];
+      list.push({
+        id: `alert-leak-${topLeak.key}`,
+        level: 'amber',
+        title: t('assistant.alertLeakTitle'),
+        body: t('assistant.alertLeakBody', {
+          label: topLeak.label,
+          monthly: formatMoney(topLeak.total30DaysMinor),
+          yearly: formatMoney(topLeak.yearlyMinor),
+        }),
+      });
+    }
+
+    if (list.length === 0) {
+      list.push({
+        id: 'alert-all-good',
+        level: 'green',
+        title: t('assistant.alertAllGoodTitle'),
+        body: t('assistant.alertAllGoodBody'),
+      });
+    }
+
+    return list.slice(0, 3);
+  }
+
+  answer(question: string, ctx: AssistantContext): AssistantAnswer {
+    const composed = this.compose(question, ctx);
+    return { ...composed, steps: this.collectSteps(composed.intent, question, ctx) };
+  }
+
+  /** Niyete karşılık gelen aracı çalıştırır ve adımı döndürür ("Nasıl buldum?" bölümü). */
+  private collectSteps(
+    intent: AssistantIntent,
+    question: string,
+    ctx: AssistantContext
+  ): AssistantStep[] {
+    switch (intent) {
+      case 'weeklyTop':
+        return [runTool('weekly_top', {}, ctx)];
+      case 'forecast':
+      case 'savings':
+        return [runTool('month_end_forecast', {}, ctx)];
+      case 'leaks':
+        return [runTool('find_leaks', {}, ctx)];
+      case 'simulate': {
+        const { category, pct } = extractSimulateParams(question, ctx.data.categories);
+        const target = category ?? this.fallbackCategory(ctx);
+        return target
+          ? [runTool('simulate_cut', { category: target.name, percent: pct }, ctx)]
+          : [];
+      }
+      default:
+        return [];
+    }
+  }
+
+  /** Soruda kategori yoksa en çok sapan değişken kategori kullanılır. */
+  private fallbackCategory(ctx: AssistantContext): Category | null {
+    const summary = computeMonthSummary(ctx.data, ctx.today);
+    return (
+      summary.topDeviatingCategories.find((c) => c.category.kind === 'variable')?.category ?? null
+    );
+  }
+
+  private compose(question: string, ctx: AssistantContext): Omit<AssistantAnswer, 'steps'> {
+    const intent = detectIntent(question);
+    const summary = computeMonthSummary(ctx.data, ctx.today);
+
+    if (intent === 'weeklyTop') {
+      if (!summary.weeklyTop) {
+        return {
+          intent,
+          text: t('assistant.answers.weeklyTopEmpty'),
+          showQuickChips: false,
+        };
+      }
+      return {
+        intent,
+        text: t('assistant.answers.weeklyTopFound', {
+          emoji: summary.weeklyTop.categoryEmoji,
+          categoryWithSuffix: withDativeSuffix(summary.weeklyTop.categoryName),
+          amount: formatMoney(summary.weeklyTop.amountMinor),
+          change: formatChangeText(summary.weeklyTop.changePct),
+        }),
+        showQuickChips: false,
+      };
+    }
+
+    if (intent === 'forecast') {
+      if (summary.forecast.overrunMinor > 0) {
+        return {
+          intent,
+          text: t('assistant.answers.forecastOverrun', {
+            spent: formatMoney(summary.forecast.spentMinor),
+            projected: formatMoney(summary.forecast.projectedMinor),
+            overrun: formatMoney(summary.forecast.overrunMinor),
+            goal: formatMoney(summary.savingsGoalMinor),
+            projectedSavings: formatMoney(summary.projectedSavingsMinor),
+          }),
+          showQuickChips: false,
+        };
+      }
+      return {
+        intent,
+        text: t('assistant.answers.forecastSafe', {
+          spent: formatMoney(summary.forecast.spentMinor),
+          projected: formatMoney(summary.forecast.projectedMinor),
+          remaining: formatMoney(Math.abs(summary.forecast.overrunMinor)),
+        }),
+        showQuickChips: false,
+      };
+    }
+
+    if (intent === 'leaks') {
+      if (summary.leaks.length === 0) {
+        return {
+          intent,
+          text: t('assistant.answers.leaksEmpty'),
+          showQuickChips: false,
+        };
+      }
+      const totalYearly = summary.leaks.reduce((s, l) => s + l.yearlyMinor, 0);
+      const listText = summary.leaks
+        .slice(0, 4)
+        .map((l) =>
+          t('assistant.answers.leaksItem', {
+            label: l.label,
+            type:
+              l.kind === 'subscription'
+                ? t('dashboard.leakTypeSubscription')
+                : t('dashboard.leakTypeSmall'),
+            monthly: formatMoney(l.total30DaysMinor),
+            yearly: formatMoney(l.yearlyMinor),
+          })
+        )
+        .join('; ');
+      return {
+        intent,
+        text: t('assistant.answers.leaksFound', {
+          count: summary.leaks.length,
+          totalYearly: formatMoney(totalYearly),
+          list: listText,
+        }),
+        showQuickChips: false,
+      };
+    }
+
+    if (intent === 'savings') {
+      if (summary.forecast.overrunMinor > 0) {
+        return {
+          intent,
+          text: t('assistant.answers.savingsOverrun', {
+            goal: formatMoney(summary.savingsGoalMinor),
+            overrun: formatMoney(summary.forecast.overrunMinor),
+            projectedSavings: formatMoney(summary.projectedSavingsMinor),
+          }),
+          showQuickChips: false,
+        };
+      }
+      return {
+        intent,
+        text: t('assistant.answers.savingsSafe', {
+          goal: formatMoney(summary.savingsGoalMinor),
+          projectedSavings: formatMoney(summary.projectedSavingsMinor),
+        }),
+        showQuickChips: false,
+      };
+    }
+
+    if (intent === 'simulate') {
+      const { category, pct } = extractSimulateParams(question, ctx.data.categories);
+      const fallbackCat = category ?? this.fallbackCategory(ctx);
+
+      if (!fallbackCat) {
+        return {
+          intent,
+          text: t('assistant.answers.simulateNoCategory'),
+          showQuickChips: true,
+        };
+      }
+
+      const sim = simulateCut(ctx.data, ctx.today, fallbackCat.id, pct);
+      const req = requiredCutPct(ctx.data, ctx.today, fallbackCat.id);
+
+      if (sim.newOverrunMinor > 0) {
+        const requiredText =
+          req.status === 'achievable' && req.pct !== null
+            ? t('dashboard.simulatorRequired', { pct: req.pct })
+            : req.status === 'impossible'
+            ? t('dashboard.simulatorImpossible')
+            : '';
+        return {
+          intent,
+          text: t('assistant.answers.simulateOverrun', {
+            emoji: fallbackCat.emoji,
+            category: fallbackCat.name,
+            pct: sim.cutPct,
+            saving: formatMoney(sim.savingMinor),
+            newOverrun: formatMoney(sim.newOverrunMinor),
+            requiredText,
+          }),
+          showQuickChips: false,
+        };
+      }
+
+      return {
+        intent,
+        text: t('assistant.answers.simulateSafe', {
+          emoji: fallbackCat.emoji,
+          category: fallbackCat.name,
+          pct: sim.cutPct,
+          saving: formatMoney(sim.savingMinor),
+          remaining: formatMoney(Math.abs(sim.newOverrunMinor)),
+        }),
+        showQuickChips: false,
+      };
+    }
+
+    return {
+      intent: 'help',
+      text: t('assistant.answers.help'),
+      showQuickChips: true,
+    };
+  }
+}
+===== core/assistant/RuleBasedAssistant.ts SONU =====
+
+===== 4) features/assistant/useAssistantController.ts (TAMAMINI DEĞİŞTİR) =====
+import { useMemo, useState } from 'react';
+import { AssistantStep } from '../../core/assistant/AssistantService';
+import { t } from '../../i18n/t';
+import { BUILD_INFO, formatBuildTime } from '../../shared/buildInfo';
+import { useBudget } from '../../state/BudgetProvider';
+
+export interface ChatTurn {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  showQuickChips?: boolean;
+  steps?: AssistantStep[];
+}
+
+export function useAssistantController() {
+  const { data, effectiveToday, assistantService } = useBudget();
+
+  const [input, setInput] = useState('');
+  const [messages, setMessages] = useState<ChatTurn[]>([]);
+
+  const ctx = useMemo(
+    () => ({ data, today: effectiveToday }),
+    [data, effectiveToday]
+  );
+
+  const alerts = useMemo(() => assistantService.alerts(ctx), [assistantService, ctx]);
+
+  const quickQuestions = useMemo(
+    () => [
+      t('assistant.qWeeklyTop'),
+      t('assistant.qForecast'),
+      t('assistant.qLeaks'),
+      t('assistant.qSavings'),
+      t('assistant.qSimulate'),
+    ],
+    []
+  );
+
+  const ask = (rawQuestion: string) => {
+    const trimmed = rawQuestion.trim();
+    if (!trimmed) {
+      return;
+    }
+    const response = assistantService.answer(trimmed, ctx);
+    setMessages((prev) => [
+      ...prev,
+      { id: crypto.randomUUID(), role: 'user', text: trimmed },
+      {
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        text: response.text,
+        showQuickChips: response.showQuickChips,
+        steps: response.steps,
+      },
+    ]);
+    setInput('');
+  };
+
+  const clearChat = () => setMessages([]);
+
+  const buildFooterLine = useMemo(
+    () =>
+      t('buildInfo.footerLine', {
+        version: BUILD_INFO.version,
+        time: formatBuildTime(BUILD_INFO.buildTimeIso),
+        commit: BUILD_INFO.commitSha,
+      }),
+    []
+  );
+
+  return {
+    alerts,
+    quickQuestions,
+    messages,
+    input,
+    setInput,
+    ask,
+    clearChat,
+    buildFooterLine,
+  };
+}
+===== features/assistant/useAssistantController.ts SONU =====
+
+===== 5) features/assistant/AssistantView.tsx (TAMAMINI DEĞİŞTİR) =====
+import React, { useEffect, useRef } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  Send,
+  Clock,
+  PanelLeftClose,
+  PanelLeftOpen,
+  MessageCircle,
+} from 'lucide-react';
+import { StatusLevel } from '../../core/engine/summary';
+import { t } from '../../i18n/t';
+import { useAssistantController } from './useAssistantController';
+
+export interface AssistantViewProps {
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
+  focusSignal?: number;
+}
+
+function AlertStyle(level: StatusLevel) {
+  if (level === 'red') {
+    return {
+      box: 'bg-red-50 border-red-300 text-red-950',
+      icon: <AlertCircle className="w-5 h-5 text-red-700 shrink-0 mt-0.5" />,
+    };
+  }
+  if (level === 'amber') {
+    return {
+      box: 'bg-amber-50 border-amber-300 text-amber-950',
+      icon: <AlertTriangle className="w-5 h-5 text-amber-800 shrink-0 mt-0.5" />,
+    };
+  }
+  if (level === 'gray') {
+    return {
+      box: 'bg-slate-50 border-slate-300 text-slate-900',
+      icon: <Clock className="w-5 h-5 text-slate-700 shrink-0 mt-0.5" />,
+    };
+  }
+  return {
+    box: 'bg-emerald-50 border-emerald-300 text-emerald-950',
+    icon: <CheckCircle2 className="w-5 h-5 text-emerald-800 shrink-0 mt-0.5" />,
+  };
+}
+
+export const AssistantView: React.FC<AssistantViewProps> = ({
+  collapsed = false,
+  onToggleCollapse,
+  focusSignal = 0,
+}) => {
+  const ctrl = useAssistantController();
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (ctrl.messages.length > 0) {
+      bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [ctrl.messages]);
+
+  useEffect(() => {
+    if (focusSignal > 0 && !collapsed) {
+      window.setTimeout(() => {
+        inputRef.current?.focus();
+      }, 30);
+    }
+  }, [focusSignal, collapsed]);
+
+  if (collapsed && onToggleCollapse) {
+    const hasRed = ctrl.alerts.some((a) => a.level === 'red');
+    const hasAmber = ctrl.alerts.some((a) => a.level === 'amber');
+    return (
+      <div className="h-full w-16 bg-white flex flex-col items-center py-3 gap-3">
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          aria-label={t('assistant.expandPanel')}
+          title={t('assistant.expandPanel')}
+          className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-800 hover:bg-slate-100 cursor-pointer"
+        >
+          <PanelLeftOpen className="w-5 h-5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          aria-label={t('assistant.alertsTitle')}
+          title={t('assistant.alertsTitle')}
+          className={`min-h-[44px] min-w-[44px] flex flex-col items-center justify-center rounded-xl border cursor-pointer ${
+            hasRed
+              ? 'bg-red-50 border-red-300 text-red-700'
+              : hasAmber
+              ? 'bg-amber-50 border-amber-300 text-amber-800'
+              : 'bg-emerald-50 border-emerald-300 text-emerald-800'
+          }`}
+        >
+          {hasRed ? (
+            <AlertCircle className="w-5 h-5" />
+          ) : hasAmber ? (
+            <AlertTriangle className="w-5 h-5" />
+          ) : (
+            <CheckCircle2 className="w-5 h-5" />
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          aria-label={t('assistant.title')}
+          title={t('assistant.title')}
+          className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-teal-800 hover:bg-teal-50 cursor-pointer"
+        >
+          <MessageCircle className="w-5 h-5" />
+        </button>
+      </div>
+    );
+  }
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    ctrl.ask(ctrl.input);
+  };
+
+  return (
+    <div className="flex flex-col h-full bg-white">
+      {/* Scrollable Coach Feed: Uyarılar + Hazır Sorular + Sohbet */}
+      <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+        <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200">
+          <div className="min-w-0">
+            <h2 className="text-lg font-bold text-slate-900">
+              {t('assistant.title')}
+            </h2>
+            <p className="text-sm text-slate-700">{t('assistant.subtitle')}</p>
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            {ctrl.messages.length > 0 ? (
+              <button
+                type="button"
+                onClick={ctrl.clearChat}
+                className="text-sm font-semibold text-slate-700 hover:text-slate-950 min-h-[44px] px-2 cursor-pointer"
+              >
+                {t('assistant.clearChat')}
+              </button>
+            ) : null}
+            {onToggleCollapse ? (
+              <button
+                type="button"
+                onClick={onToggleCollapse}
+                aria-label={t('assistant.collapsePanel')}
+                title={t('assistant.collapsePanel')}
+                className="hidden lg:inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-slate-700 hover:bg-slate-100 hover:text-slate-950 cursor-pointer"
+              >
+                <PanelLeftClose className="w-5 h-5" />
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        {/* 1. Uyarılar (never clipped, full wrapping) */}
+        <div className="space-y-2.5">
+          <p className="text-sm font-bold text-slate-800">
+            {t('assistant.alertsTitle')}
+          </p>
+          {ctrl.alerts.map((al) => {
+            const style = AlertStyle(al.level);
+            return (
+              <div
+                key={al.id}
+                className={`p-3.5 rounded-xl border flex items-start gap-2.5 ${style.box}`}
+              >
+                {style.icon}
+                <div className="min-w-0 flex-1 break-words">
+                  <p className="text-sm font-bold leading-snug">{al.title}</p>
+                  <p className="text-sm leading-snug mt-0.5 tabular-nums break-words">
+                    {al.body}
+                  </p>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* 2. Hazır Sorular (>= 44px height card buttons) */}
+        <div className="space-y-2">
+          <p className="text-sm font-bold text-slate-800">
+            {t('assistant.quickQuestionsTitle')}
+          </p>
+          <div className="flex flex-col gap-2">
+            {ctrl.quickQuestions.map((q) => (
+              <button
+                key={q}
+                type="button"
+                onClick={() => ctrl.ask(q)}
+                className="w-full min-h-[44px] px-3.5 py-2.5 text-left text-base font-medium text-slate-900 bg-white border border-slate-300 rounded-xl hover:bg-teal-50 hover:border-teal-700 transition-colors cursor-pointer"
+              >
+                {q}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* 3. Sohbet Geçmişi */}
+        {ctrl.messages.length > 0 ? (
+          <div className="space-y-3 pt-2 border-t border-slate-200">
+            {ctrl.messages.map((msg) => (
+              <div
+                key={msg.id}
+                className={`flex flex-col ${
+                  msg.role === 'user' ? 'items-end' : 'items-start'
+                }`}
+              >
+                <div
+                  className={`max-w-[92%] px-3.5 py-2.5 rounded-2xl text-base leading-snug tabular-nums break-words ${
+                    msg.role === 'user'
+                      ? 'bg-teal-700 text-white'
+                      : 'bg-slate-100 text-slate-900 border border-slate-300'
+                  }`}
+                >
+                  {msg.text}
+                </div>
+                {msg.steps && msg.steps.length > 0 ? (
+                  <details className="max-w-[92%] w-full mt-1.5 text-sm text-slate-900">
+                    <summary className="min-h-[44px] flex items-center px-2 font-semibold text-teal-900 cursor-pointer">
+                      {t('assistant.stepsTitle')}
+                    </summary>
+                    <ol className="space-y-2 px-2 pb-1">
+                      {msg.steps.map((step, index) => (
+                        <li
+                          key={`${msg.id}-step-${index}`}
+                          className="p-3 bg-white border border-slate-300 rounded-xl break-words"
+                        >
+                          <p className="font-bold">
+                            {t('assistant.stepTool', { number: index + 1, tool: step.tool })}
+                          </p>
+                          {Object.entries(step.args).map(([name, value]) => (
+                            <p key={name} className="text-slate-700">
+                              {name}: {value}
+                            </p>
+                          ))}
+                          <p className="mt-1 whitespace-pre-line tabular-nums">
+                            {step.observation}
+                          </p>
+                        </li>
+                      ))}
+                    </ol>
+                  </details>
+                ) : null}
+                {msg.showQuickChips ? (
+                  <div className="flex flex-col gap-1.5 mt-2 w-full">
+                    {ctrl.quickQuestions.map((q) => (
+                      <button
+                        key={`${msg.id}-${q}`}
+                        type="button"
+                        onClick={() => ctrl.ask(q)}
+                        className="w-full min-h-[44px] px-3 py-2 text-left text-sm font-semibold text-teal-900 bg-teal-50 border border-teal-300 rounded-xl hover:bg-teal-100 cursor-pointer"
+                      >
+                        {q}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ))}
+            <div ref={bottomRef} />
+          </div>
+        ) : null}
+      </div>
+
+      {/* Sabit Soru Giriş Kutusu */}
+      <form
+        onSubmit={handleSubmit}
+        className="p-3 border-t border-slate-200 bg-slate-50 flex items-center gap-2 shrink-0"
+      >
+        <input
+          ref={inputRef}
+          type="text"
+          value={ctrl.input}
+          onChange={(e) => ctrl.setInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              inputRef.current?.blur();
+            }
+          }}
+          placeholder={t('assistant.inputPlaceholder')}
+          aria-label={t('assistant.inputPlaceholder')}
+          className="flex-1 min-w-0 min-h-[44px] px-3.5 text-base text-slate-900 bg-white border border-slate-300 rounded-xl"
+        />
+        <button
+          type="submit"
+          aria-label={t('assistant.sendButton')}
+          className="min-h-[44px] min-w-[44px] px-3.5 flex items-center justify-center rounded-xl bg-teal-700 text-white hover:bg-teal-800 cursor-pointer shrink-0"
+        >
+          <Send className="w-5 h-5" />
+        </button>
+      </form>
+      <div className="presentation-hide hidden lg:block px-3 py-1.5 border-t border-slate-200 bg-slate-50 text-[13px] text-slate-700 tabular-nums text-center truncate shrink-0">
+        {ctrl.buildFooterLine}
+      </div>
+    </div>
+  );
+};
+===== features/assistant/AssistantView.tsx SONU =====
+
+===== 6) i18n/tr.json (YALNIZ EKLE) =====
+"assistant" nesnesinin içinde, "expandPanel" satırından hemen SONRA şu satırları ekle:
+
+    "stepsTitle": "🔍 Nasıl buldum?",
+    "stepTool": "{{number}}. Araç: {{tool}}",
+    "tools": {
+      "over": "bütçeyi {{amount}} aşıyor",
+      "under": "bütçenin {{amount}} altında",
+      "forecastResult": "Harcanan: {{spent}}. Ay sonu tahmini: {{projected}}. Bütçe: {{budget}} ({{difference}}). Birikim hedefi: {{goal}}, öngörülen birikim: {{projectedSavings}}.",
+      "weeklyTopResult": "Son 7 günde en çok harcanan: {{category}}, {{amount}}. Önceki 7 gün: {{previous}}.",
+      "weeklyTopEmpty": "Son 7 günde değişken gider yok.",
+      "leaksItem": "{{label}}: {{count}} kez, 30 günde {{monthly}}, yılda {{yearly}}.",
+      "leaksEmpty": "Son 30 günde gizli kayıp yok.",
+      "simulateResult": "{{category}} %{{pct}} kısılırsa tasarruf: {{saving}}. Yeni ay sonu tahmini: {{projected}} ({{difference}}).",
+      "categoryNotFound": "Kategori bulunamadı. Geçerli adlar: {{names}}",
+      "percentInvalid": "Yüzde 0 ile 100 arasında bir sayı olmalı. Örnek: 30",
+      "toolNotFound": "Araç bulunamadı. Geçerli araçlar: {{names}}"
+    },
+===== i18n/tr.json SONU =====
+
+BİTTİ LİSTESİ (hepsini kontrol et ve sonucu bana kısaca yaz)
+- Uygulama hatasız derleniyor.
+- Koçta "Market'i %30 azaltırsam?" sorulunca cevabın altında "Nasıl buldum?" çıkıyor.
+- Açılınca "1. Araç: simulate_cut", "category: Market", "percent: 30" ve sonuç satırı görünüyor.
+- "merhaba" yazılınca "Nasıl buldum?" ÇIKMIYOR (araç çağrılmadı).
+- 6 dosya dışında değişen dosya yok.
